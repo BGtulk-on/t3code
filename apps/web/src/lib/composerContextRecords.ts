@@ -324,7 +324,8 @@ export function previewAnnotationContextLabel(
   annotation: PreviewAnnotationPayload,
   resolve?: MessageResolver,
 ): string {
-  const comment = annotation.comment.trim().replace(/\s+/g, " ");
+  const firstLine = annotation.comment.trim().split("\n")[0]?.trim() ?? "";
+  const comment = firstLine.replace(/\s+/g, " ");
   if (comment) {
     if (comment.length <= PREVIEW_LABEL_MAX_CHARS) return comment;
     const characters = Array.from(comment);

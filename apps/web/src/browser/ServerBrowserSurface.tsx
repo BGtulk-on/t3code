@@ -7,6 +7,8 @@ import {
   type PreviewStreamControl,
   type PreviewStreamDownload,
   type PreviewStreamFileChooser,
+  type PreviewStreamInspectedElement,
+  type PreviewStreamSnapTarget,
   uploadPreviewStreamFiles,
   type PreviewStreamInput,
   type PreviewStreamMouseButton,
@@ -46,6 +48,29 @@ import { cn } from "~/lib/utils";
 import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
 
+export interface ServerBrowserSnapHit {
+  readonly edge: PreviewStreamSnapTarget["edge"];
+  readonly clientRect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+export interface ServerBrowserInspectedHit {
+  readonly requestId: number;
+  readonly element: PreviewStreamInspectedElement | null;
+  readonly clientRect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  readonly snapX: ServerBrowserSnapHit | null;
+  readonly snapY: ServerBrowserSnapHit | null;
+}
+
 export interface ServerBrowserHandle {
   readonly navigate: (url: string) => void;
   readonly history: (delta: -1 | 1) => void;
@@ -53,6 +78,61 @@ export interface ServerBrowserHandle {
   readonly stopLoading: () => void;
   readonly viewport: (setting: PreviewViewportSetting) => void;
   readonly canvas: () => HTMLCanvasElement | null;
+  readonly canvasImageRect: () => {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  readonly inspectElement: (
+    clientX: number,
+    clientY: number,
+    requestId: number,
+    includeSnap?: boolean,
+  ) => void;
+}
+
+function getCanvasImageRect(
+  canvas: HTMLCanvasElement | null,
+  hasFrame: boolean,
+): {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+} | null {
+  if (!canvas || !hasFrame || !(canvas.width > 0 && canvas.height > 0)) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return null;
+  const fit = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  const width = canvas.width * fit;
+  const height = canvas.height * fit;
+  if (!(width > 0 && height > 0)) return null;
+  return {
+    left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2,
+    width,
+    height,
+  };
+}
+
+function pageRectToClientRect(
+  pageRect: PreviewStreamInspectedElement["rect"],
+  canvas: HTMLCanvasElement | null,
+  viewport: PreviewStreamViewport | null,
+  hasFrame: boolean,
+): ServerBrowserInspectedHit["clientRect"] {
+  if (!viewport) return null;
+  const imageRect = getCanvasImageRect(canvas, hasFrame);
+  if (!imageRect) return null;
+  const scaleX = imageRect.width / viewport.width;
+  const scaleY = imageRect.height / viewport.height;
+  return {
+    x: Math.round(imageRect.left + pageRect.x * scaleX),
+    y: Math.round(imageRect.top + pageRect.y * scaleY),
+    width: Math.max(1, Math.round(pageRect.width * scaleX)),
+    height: Math.max(1, Math.round(pageRect.height * scaleY)),
+  };
 }
 
 const RESIZE_THROTTLE_MS = 150;
@@ -199,10 +279,12 @@ export function ServerBrowserSurface(props: {
   readonly followSize?: boolean;
   readonly controlPosition?: "top" | "bottom";
   readonly onFirstFrame?: () => void;
+  readonly onFramePainted?: (timestampMs: number) => void;
   readonly onNoFrames?: () => void;
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
   readonly onControlBarHeight?: (height: number) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
+  readonly onInspectElement?: (hit: ServerBrowserInspectedHit) => void;
   readonly onPopup?: (tabId: string) => void;
   readonly className?: string;
   readonly pdfUrl?: string | null;
@@ -216,10 +298,12 @@ export function ServerBrowserSurface(props: {
     followSize = true,
     controlPosition = "top",
     onFirstFrame,
+    onFramePainted,
     onNoFrames,
     onViewport,
     onControlBarHeight,
     onControl,
+    onInspectElement,
     onPopup,
     className,
     pdfUrl = null,
@@ -297,6 +381,8 @@ export function ServerBrowserSurface(props: {
     offerDownload(download, resolve),
   );
   const firstFrame = useEffectEvent(() => onFirstFrame?.());
+  const framePainted = useEffectEvent((timestampMs: number) => onFramePainted?.(timestampMs));
+  const lastFrameNotifyAtRef = useRef(0);
   const [framesStalled, setFramesStalled] = useState(false);
   const syncNoFrameTimer = useEffectEvent((paused: boolean) => {
     if (noFrameTimerRef.current !== null) clearTimeout(noFrameTimerRef.current);
@@ -313,6 +399,9 @@ export function ServerBrowserSurface(props: {
   );
   const controlBarResized = useEffectEvent((height: number) => onControlBarHeight?.(height));
   const controlChanged = useEffectEvent((next: PreviewStreamControl | null) => onControl?.(next));
+  const elementInspected = useEffectEvent((hit: ServerBrowserInspectedHit) =>
+    onInspectElement?.(hit),
+  );
   const popupOpened = useEffectEvent((popupTabId: string) => onPopup?.(popupTabId));
   // A ref, not state: a new cap goes to the open stream, since reconnecting drops control.
   // Bumping the generation reconnects with it when the stream cannot take it in place.
@@ -404,19 +493,18 @@ export function ServerBrowserSurface(props: {
     scheduleFlush();
   };
 
-  const pagePoint = (clientX: number, clientY: number, clamp: boolean): PagePoint | null => {
-    const canvas = canvasRef.current;
+  const clientPointToPagePoint = (
+    clientX: number,
+    clientY: number,
+    clamp: boolean,
+  ): PagePoint | null => {
     const viewport = viewportRef.current;
-    if (!canvas || !viewport || !hasFrameRef.current || controlRef.current?.controller !== "you")
-      return null;
-    const rect = canvas.getBoundingClientRect();
-    const fit = Math.min(rect.width / canvas.width, rect.height / canvas.height);
-    const width = canvas.width * fit;
-    const height = canvas.height * fit;
-    if (!(width > 0 && height > 0)) return null;
-    const scale = viewport.width / width;
-    const x = (clientX - rect.left - (rect.width - width) / 2) * scale;
-    const y = (clientY - rect.top - (rect.height - height) / 2) * (viewport.height / height);
+    if (!viewport) return null;
+    const imageRect = getCanvasImageRect(canvasRef.current, hasFrameRef.current);
+    if (!imageRect) return null;
+    const scale = viewport.width / imageRect.width;
+    const x = (clientX - imageRect.left) * scale;
+    const y = (clientY - imageRect.top) * (viewport.height / imageRect.height);
     const inside = x >= 0 && y >= 0 && x <= viewport.width && y <= viewport.height;
     if (!inside && !clamp) return null;
     return {
@@ -424,6 +512,11 @@ export function ServerBrowserSurface(props: {
       y: Math.min(Math.max(y, 0), viewport.height),
       scale,
     };
+  };
+
+  const pagePoint = (clientX: number, clientY: number, clamp: boolean): PagePoint | null => {
+    if (controlRef.current?.controller !== "you") return null;
+    return clientPointToPagePoint(clientX, clientY, clamp);
   };
 
   const countClick = (button: PreviewStreamMouseButton, x: number, y: number, time: number) => {
@@ -456,6 +549,20 @@ export function ServerBrowserSurface(props: {
       stopLoading: () => send({ type: "stopLoading" }),
       viewport: (setting) => send({ type: "viewport", setting }),
       canvas: () => (!pdfUrl && hasFrameRef.current ? canvasRef.current : null),
+      canvasImageRect: () =>
+        pdfUrl ? null : getCanvasImageRect(canvasRef.current, hasFrameRef.current),
+      inspectElement: (clientX, clientY, requestId, includeSnap) => {
+        if (pdfUrl) return;
+        const point = clientPointToPagePoint(clientX, clientY, false);
+        if (!point) return;
+        send({
+          type: "inspectElement",
+          requestId,
+          x: Math.round(point.x),
+          y: Math.round(point.y),
+          ...(includeSnap ? { includeSnap: true } : {}),
+        });
+      },
     }),
     [pdfUrl, send],
   );
@@ -559,6 +666,11 @@ export function ServerBrowserSurface(props: {
         onFrame: (jpeg) => {
           unauthorizedRef.current = 0;
           painter.paint(jpeg);
+          const now = performance.now();
+          if (now - lastFrameNotifyAtRef.current >= 250) {
+            lastFrameNotifyAtRef.current = now;
+            framePainted(now);
+          }
         },
         onProbe: (result) => {
           if (controlRef.current?.controller !== "you") return;
@@ -571,6 +683,40 @@ export function ServerBrowserSurface(props: {
           probeRef.current = null;
           if (result.editable) inputRef.current?.focus({ preventScroll: true });
           else inputRef.current?.blur();
+        },
+        onInspectElement: (result) => {
+          const snapXRect = result.snapX
+            ? pageRectToClientRect(
+                result.snapX.rect,
+                canvasRef.current,
+                viewportRef.current,
+                hasFrameRef.current,
+              )
+            : null;
+          const snapYRect = result.snapY
+            ? pageRectToClientRect(
+                result.snapY.rect,
+                canvasRef.current,
+                viewportRef.current,
+                hasFrameRef.current,
+              )
+            : null;
+          elementInspected({
+            requestId: result.requestId,
+            element: result.element,
+            clientRect: result.element
+              ? pageRectToClientRect(
+                  result.element.rect,
+                  canvasRef.current,
+                  viewportRef.current,
+                  hasFrameRef.current,
+                )
+              : null,
+            snapX:
+              result.snapX && snapXRect ? { edge: result.snapX.edge, clientRect: snapXRect } : null,
+            snapY:
+              result.snapY && snapYRect ? { edge: result.snapY.edge, clientRect: snapYRect } : null,
+          });
         },
         onPointer: (pointer) => {
           const placed = placeAgentCursor(pointer, canvasRef.current, viewportRef.current);

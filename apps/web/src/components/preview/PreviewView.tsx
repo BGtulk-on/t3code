@@ -44,6 +44,7 @@ import {
 } from "~/browserHistoryStore";
 import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
+import { releaseAttachmentUpload } from "~/lib/attachmentUploadQueue";
 import { readComposerImageBytes } from "../chat/composerAttachmentFiles";
 import { ensureLocalApi } from "~/localApi";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
@@ -108,13 +109,38 @@ import {
   useDesktopLoadsLoopback,
   useRendersServerTabNatively,
 } from "~/browser/previewRuntime";
-import { ServerBrowserSurface, type ServerBrowserHandle } from "~/browser/ServerBrowserSurface";
+import {
+  ServerBrowserSurface,
+  type ServerBrowserHandle,
+  type ServerBrowserInspectedHit,
+} from "~/browser/ServerBrowserSurface";
 import { cn } from "~/lib/utils";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
 import { usePreviewSession } from "./usePreviewSession";
 import { ZoomIndicator } from "./ZoomIndicator";
 import { AgentBrowserCursor } from "./AgentBrowserCursor";
 import { PreviewFindBar } from "./PreviewFindBar";
+import { DesignModeInspector } from "./designMode/DesignModeInspector";
+import { DesignModeOverlay, type DesignModeHoveredElement } from "./designMode/DesignModeOverlay";
+import { DesignModeToolbar } from "./designMode/DesignModeToolbar";
+import {
+  buildDesignModeAnnotationPayload,
+  commitDesignModeLayers,
+  compositeDesignModeScreenshot,
+  redoDesignModeState,
+  reorderDesignModeLayers,
+  undoDesignModeState,
+  type DesignModeElementPin,
+  type DesignModeGuide,
+  type DesignModeLayer,
+  type DesignModeState,
+  type DesignModeTool,
+} from "./designMode/designModeState";
+import {
+  designModeSessionKey,
+  getDesignModeSession,
+  useDesignModeStore,
+} from "./designMode/designModeStore";
 import {
   findActiveBrowserRecordingRuntimeTabId,
   isBrowserRecordingStartCancelledError,
@@ -129,8 +155,9 @@ import {
   fileAttachmentTooLargeMessage,
   uploadTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
+import { isEditableFocused } from "~/lib/editableFocus";
 import { observeResize } from "~/lib/observeResize";
-import { useOwnerWindow } from "~/lib/ownerWindow";
+import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
 type SavedCaptureArtifact = Pick<
@@ -216,6 +243,7 @@ export function PreviewView({
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const [find, setFind] = useState<{ tabId: string; requestId: number } | null>(null);
   const [pickActive, setPickActive] = useState(false);
+  const threadKey = scopedThreadKey(threadRef);
   const canSendAnnotation =
     useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope) &&
     Boolean(onSendAnnotation);
@@ -230,7 +258,9 @@ export function PreviewView({
     BROWSER_HISTORY_MAX_ENTRIES_PER_PROJECT,
   );
   const addPreviewAnnotation = useComposerDraftStore((store) => store.addPreviewAnnotation);
+  const removePreviewAnnotation = useComposerDraftStore((store) => store.removePreviewAnnotation);
   const addImage = useComposerDraftStore((store) => store.addImage);
+  const removeImage = useComposerDraftStore((store) => store.removeImage);
   const composerRef = useComposerHandleContext();
   const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(threadRef.environmentId);
   const open = useAtomCommand(previewEnvironment.open);
@@ -250,6 +280,41 @@ export function PreviewView({
   const runtimeTabId = tabId
     ? previewRuntimeTabId(threadRef, previewState.serverEpoch, tabId)
     : null;
+  const designSessionKey = designModeSessionKey(threadKey, tabId);
+  const designSession = useDesignModeStore((store) =>
+    getDesignModeSession(store, designSessionKey),
+  );
+  const setDesignSession = useDesignModeStore((store) => store.setSession);
+  const designMode = designSession.state;
+  const activeDesignAnnotationId = designSession.annotationId;
+  const designModeRef = useRef(designMode);
+  const setDesignMode = (updater: (current: DesignModeState) => DesignModeState) => {
+    setDesignSession(designSessionKey, (session) => {
+      const nextState = updater(session.state);
+      designModeRef.current = nextState;
+      return nextState === session.state ? session : { ...session, state: nextState };
+    });
+  };
+  const setActiveDesignAnnotationId = (annotationId: string | null) => {
+    setDesignSession(designSessionKey, (session) =>
+      session.annotationId === annotationId ? session : { ...session, annotationId },
+    );
+  };
+  const [hoveredDesignState, setHoveredDesignState] = useState<{
+    readonly tabId: string | null;
+    readonly hit: DesignModeHoveredElement;
+  } | null>(null);
+  const hoveredDesignElement =
+    hoveredDesignState?.tabId === runtimeTabId ? hoveredDesignState.hit : null;
+  const inspectRequestIdRef = useRef(0);
+  const lastAppliedInspectRequestIdRef = useRef(0);
+  const minValidInspectRequestIdRef = useRef(0);
+  const lastInspectTabIdRef = useRef<string | null>(null);
+  const lastInspectClientPointRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const designSyncGenRef = useRef<Map<string, number>>(new Map());
+  const designAnnotationIdRef = useRef<string | null>(activeDesignAnnotationId);
+  const designOverlaySizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const cancelDesignDraftRef = useRef<(() => boolean) | null>(null);
   if (find !== null && find.tabId !== runtimeTabId) setFind(null);
   const recordingRuntimeTabId =
     tabId && runtimeTabId
@@ -1018,10 +1083,440 @@ export function PreviewView({
     };
   }, [visible, view]);
 
+  const designModeVisible =
+    designMode.active && Boolean(runtimeTabId && snapshot && !showEmptyState && !isUnreachable);
+
+  const invalidatePendingInspects = () => {
+    minValidInspectRequestIdRef.current = inspectRequestIdRef.current + 1;
+    lastAppliedInspectRequestIdRef.current = inspectRequestIdRef.current;
+    lastInspectClientPointRef.current = null;
+    setHoveredDesignState(null);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates in-flight inspect requests when switching preview tabs
+  useEffect(() => {
+    if (lastInspectTabIdRef.current === runtimeTabId) return;
+    lastInspectTabIdRef.current = runtimeTabId;
+    minValidInspectRequestIdRef.current = inspectRequestIdRef.current + 1;
+    lastAppliedInspectRequestIdRef.current = inspectRequestIdRef.current;
+    lastInspectClientPointRef.current = null;
+  }, [runtimeTabId]);
+
+  const handleToggleDesignMode = () => {
+    invalidatePendingInspects();
+    applyDesignState((current) => ({ ...current, active: !current.active }));
+  };
+
+  const handleDesignSelectTool = (tool: DesignModeTool) => {
+    if (tool !== "select" && tool !== "ruler") {
+      invalidatePendingInspects();
+    }
+    applyDesignState((current) => ({ ...current, tool }));
+  };
+
+  const handleInspectClientPoint = (clientX: number, clientY: number, includeSnap: boolean) => {
+    if (!isServerTab) return;
+    lastInspectClientPointRef.current = { x: clientX, y: clientY };
+    const nextRequestId = inspectRequestIdRef.current + 1;
+    inspectRequestIdRef.current = nextRequestId;
+    serverSurfaceRef.current?.inspectElement(clientX, clientY, nextRequestId, includeSnap);
+  };
+
+  const handleServerInspectElement = (hit: ServerBrowserInspectedHit) => {
+    if (
+      hit.requestId < minValidInspectRequestIdRef.current ||
+      hit.requestId < lastAppliedInspectRequestIdRef.current
+    ) {
+      return;
+    }
+    lastAppliedInspectRequestIdRef.current = hit.requestId;
+    if (!designModeVisible) {
+      setHoveredDesignState(null);
+      return;
+    }
+    if (hit.element || hit.snapX || hit.snapY) {
+      setHoveredDesignState({
+        tabId: runtimeTabId,
+        hit: {
+          element: hit.element,
+          clientRect: hit.clientRect,
+          snapX: hit.snapX,
+          snapY: hit.snapY,
+        },
+      });
+    } else {
+      setHoveredDesignState(null);
+    }
+  };
+
+  const hasAttachedDesignAnnotation = useComposerDraftStore((store) =>
+    activeDesignAnnotationId === null
+      ? false
+      : (store
+          .getComposerDraft(threadRef)
+          ?.previewAnnotations.some((entry) => entry.id === activeDesignAnnotationId) ?? false),
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps refs aligned when reopening the preview panel or switching threads/tabs
+  useEffect(() => {
+    designModeRef.current = designMode;
+    designAnnotationIdRef.current = activeDesignAnnotationId;
+  }, [activeDesignAnnotationId, designMode]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-clears Design Mode layers when the main chat sends or removes the attached Design Mode annotation
+  useEffect(() => {
+    if (hasAttachedDesignAnnotation) {
+      if (!designSession.wasAttached) {
+        setDesignSession(designSessionKey, (session) =>
+          session.wasAttached ? session : { ...session, wasAttached: true },
+        );
+      }
+      return;
+    }
+    if (!designSession.wasAttached) return;
+    const nextGen = (designSyncGenRef.current.get(designSessionKey) ?? 0) + 1;
+    designSyncGenRef.current.set(designSessionKey, nextGen);
+    const prevId = designSession.annotationId;
+    designAnnotationIdRef.current = null;
+    setDesignSession(designSessionKey, (session) => {
+      const nextState =
+        session.state.layers.length === 0 &&
+        session.state.past.length === 0 &&
+        session.state.future.length === 0
+          ? session.state
+          : { ...session.state, layers: [], past: [], future: [], hoveredItemId: null };
+      designModeRef.current = nextState;
+      return { annotationId: null, wasAttached: false, state: nextState };
+    });
+    if (prevId) {
+      releaseAttachmentUpload(prevId);
+      removeImage(threadRef, prevId);
+    }
+  }, [
+    designSession.annotationId,
+    designSession.wasAttached,
+    designSessionKey,
+    hasAttachedDesignAnnotation,
+    removeImage,
+    setDesignSession,
+    threadRef,
+  ]);
+
+  const handleServerFramePainted = (_now: number) => {
+    if (!designModeVisible) return;
+    if (designMode.tool === "select" && lastInspectClientPointRef.current) {
+      const { x, y } = lastInspectClientPointRef.current;
+      const nextRequestId = inspectRequestIdRef.current + 1;
+      inspectRequestIdRef.current = nextRequestId;
+      serverSurfaceRef.current?.inspectElement(x, y, nextRequestId, false);
+    }
+  };
+
+  const syncDesignLayersToComposer = (nextLayers: ReadonlyArray<DesignModeLayer>) => {
+    const sessionKey = designSessionKey;
+    const targetThreadRef = threadRef;
+    const gen = (designSyncGenRef.current.get(sessionKey) ?? 0) + 1;
+    designSyncGenRef.current.set(sessionKey, gen);
+
+    const prevId = designAnnotationIdRef.current;
+    if (nextLayers.length === 0) {
+      designAnnotationIdRef.current = null;
+      setDesignSession(sessionKey, (session) =>
+        session.annotationId === null && !session.wasAttached
+          ? session
+          : { ...session, annotationId: null, wasAttached: false },
+      );
+      if (prevId) {
+        releaseAttachmentUpload(prevId);
+        removePreviewAnnotation(targetThreadRef, prevId);
+        removeImage(targetThreadRef, prevId);
+      }
+      return;
+    }
+
+    // Reuse one stable UUID per Design Mode session so the composer keeps a single chip.
+    const annotationId = prevId ?? randomUUID();
+    designAnnotationIdRef.current = annotationId;
+    if (activeDesignAnnotationId !== annotationId) {
+      setActiveDesignAnnotationId(annotationId);
+    }
+
+    const overlaySize = designOverlaySizeRef.current;
+    const screenshot = isServerTab
+      ? compositeDesignModeScreenshot({
+          sourceCanvas: serverSurfaceRef.current?.canvas() ?? null,
+          overlayWidth: overlaySize.width,
+          overlayHeight: overlaySize.height,
+          overlayRect: serverSurfaceBoxRef.current?.getBoundingClientRect() ?? null,
+          canvasImageRect: serverSurfaceRef.current?.canvasImageRect() ?? null,
+          layers: nextLayers,
+        })
+      : null;
+
+    const annotation = buildDesignModeAnnotationPayload({
+      id: annotationId,
+      pageUrl: url,
+      pageTitle:
+        navStatus._tag === "Success" || navStatus._tag === "Loading" ? navStatus.title : null,
+      layers: nextLayers,
+      screenshot,
+    });
+
+    void settlePromise(async () => {
+      const capture = capturePreviewAnnotationScreenshot(annotation);
+      if (designSyncGenRef.current.get(sessionKey) !== gen) return;
+      const finalAnnotation =
+        capture.status === "failed" ? { ...annotation, screenshot: null } : annotation;
+      if (capture.status === "captured") {
+        await readComposerImageBytes(capture.file);
+        if (designSyncGenRef.current.get(sessionKey) !== gen) return;
+      }
+      // Clear any previous upload entry for this ID before replacing the screenshot bytes.
+      releaseAttachmentUpload(annotationId);
+      removeImage(targetThreadRef, annotationId);
+      addPreviewAnnotation(targetThreadRef, finalAnnotation);
+      const screenshotFile = capture.status === "captured" ? capture.file : null;
+      if (screenshotFile && finalAnnotation.screenshot) {
+        addImage(targetThreadRef, {
+          type: "image",
+          id: annotationId,
+          name: screenshotFile.name,
+          mimeType: screenshotFile.type,
+          sizeBytes: screenshotFile.size,
+          previewUrl: finalAnnotation.screenshot.dataUrl,
+          file: screenshotFile,
+        });
+      }
+    });
+  };
+
+  const applyDesignState = (transform: (current: DesignModeState) => DesignModeState) => {
+    const current = designModeRef.current;
+    const next = transform(current);
+    if (next === current) return;
+    designModeRef.current = next;
+    setDesignMode(() => next);
+    if (next.layers !== current.layers) {
+      syncDesignLayersToComposer(next.layers);
+    }
+  };
+
+  const handleDesignAddElement = (pin: DesignModeElementPin) => {
+    applyDesignState((current) =>
+      commitDesignModeLayers(current, [...current.layers, { kind: "element", id: pin.id, pin }]),
+    );
+  };
+
+  const handleDesignAddRegion = (
+    region: Extract<DesignModeLayer, { kind: "region" }>["region"],
+  ) => {
+    applyDesignState((current) =>
+      commitDesignModeLayers(current, [
+        ...current.layers,
+        { kind: "region", id: region.id, region },
+      ]),
+    );
+  };
+
+  const handleDesignAddStroke = (
+    stroke: Extract<DesignModeLayer, { kind: "stroke" }>["stroke"],
+  ) => {
+    applyDesignState((current) =>
+      commitDesignModeLayers(current, [
+        ...current.layers,
+        { kind: "stroke", id: stroke.id, stroke },
+      ]),
+    );
+  };
+
+  const handleDesignAddGuide = (guide: DesignModeGuide) => {
+    applyDesignState((current) =>
+      commitDesignModeLayers(current, [...current.layers, { kind: "guide", id: guide.id, guide }]),
+    );
+  };
+
+  const handleDesignMoveGuide = (id: string, position: number) => {
+    applyDesignState((current) => {
+      const changed = current.layers.some(
+        (layer) => layer.kind === "guide" && layer.id === id && layer.guide.position !== position,
+      );
+      if (!changed) return current;
+      return commitDesignModeLayers(
+        current,
+        current.layers.map((layer) =>
+          layer.kind === "guide" && layer.id === id
+            ? { ...layer, guide: { ...layer.guide, position } }
+            : layer,
+        ),
+      );
+    });
+  };
+
+  const handleDesignRemoveLayer = (id: string) => {
+    applyDesignState((current) => ({
+      ...commitDesignModeLayers(
+        current,
+        current.layers.filter((layer) => layer.id !== id),
+      ),
+      hoveredItemId: current.hoveredItemId === id ? null : current.hoveredItemId,
+    }));
+  };
+
+  const handleDesignReorderLayer = (sourceId: string, targetId: string) => {
+    applyDesignState((current) => {
+      const reordered = reorderDesignModeLayers(current.layers, sourceId, targetId);
+      return reordered === current.layers ? current : commitDesignModeLayers(current, reordered);
+    });
+  };
+
+  const handleDesignUndo = () => {
+    applyDesignState(undoDesignModeState);
+  };
+
+  const handleDesignRedo = () => {
+    applyDesignState(redoDesignModeState);
+  };
+
+  const handleDesignClear = () => {
+    if (designMode.layers.length === 0) return;
+    applyDesignState((current) => ({
+      ...commitDesignModeLayers(current, []),
+      hoveredItemId: null,
+    }));
+  };
+
+  const onDesignModeKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (!designModeVisible) return;
+    const targetEl = isElementOfAnyWindow(event.target) ? event.target : null;
+    if (
+      isEditableFocused(event.target) ||
+      targetEl?.closest(
+        '[role="combobox"], [data-keybinding-capture], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+      )
+    ) {
+      return;
+    }
+    const ownerDoc = targetEl?.ownerDocument ?? view.document;
+    const activeEl = ownerDoc.activeElement;
+    const focusInPreview =
+      !activeEl ||
+      activeEl === ownerDoc.body ||
+      activeEl === ownerDoc.documentElement ||
+      (isElementOfAnyWindow(activeEl) && activeEl.closest("[data-preview-view]") !== null);
+    if (!focusInPreview) return;
+
+    const key = event.key.toLowerCase();
+    const isAsciiChar = key.length === 1 && key.charCodeAt(0) < 128;
+    const isZ = key === "z" || (event.code === "KeyZ" && !isAsciiChar);
+    const isY = key === "y" || (event.code === "KeyY" && !isAsciiChar);
+    if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+      if ((isZ && event.shiftKey) || (isY && !event.shiftKey)) {
+        if (designModeRef.current.tool !== "interact" || designModeRef.current.future.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleDesignRedo();
+        }
+        return;
+      }
+      if (isZ && !event.shiftKey) {
+        if (designModeRef.current.tool !== "interact" || designModeRef.current.past.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleDesignUndo();
+        }
+        return;
+      }
+      return;
+    }
+    if (event.altKey) return;
+    switch (key) {
+      case "v":
+        event.preventDefault();
+        handleDesignSelectTool("interact");
+        return;
+      case "e":
+        event.preventDefault();
+        handleDesignSelectTool("select");
+        return;
+      case "r":
+        event.preventDefault();
+        handleDesignSelectTool("range");
+        return;
+      case "p":
+        event.preventDefault();
+        handleDesignSelectTool("pen");
+        return;
+      case "m":
+        event.preventDefault();
+        handleDesignSelectTool("ruler");
+        return;
+      case "escape":
+        if (find !== null) return;
+        event.preventDefault();
+        if (cancelDesignDraftRef.current?.()) {
+          event.stopPropagation();
+          return;
+        }
+        applyDesignState((current) => ({ ...current, active: false }));
+        return;
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for Design Mode shortcuts on the owner window in capture phase while active
+  useEffect(() => {
+    if (!designModeVisible) return;
+    const listener = (event: KeyboardEvent) => onDesignModeKeyDown(event);
+    view.addEventListener("keydown", listener, true);
+    return () => view.removeEventListener("keydown", listener, true);
+  }, [designModeVisible, view]);
+
   const desktopSlotShown = Boolean(
     runtimeTabId && snapshot && !isServerTab && !showEmptyState && previewBridge,
   );
-  const pageOverlays = (
+  const designModeOverlays = designModeVisible ? (
+    <>
+      <DesignModeOverlay
+        state={designMode}
+        pageUrl={url}
+        pageTitle={
+          navStatus._tag === "Success" || navStatus._tag === "Loading" ? navStatus.title : null
+        }
+        hoveredElement={hoveredDesignElement}
+        cancelDraftRef={cancelDesignDraftRef}
+        onInspectClientPoint={isServerTab ? handleInspectClientPoint : undefined}
+        onClearHoveredElement={invalidatePendingInspects}
+        onAddElementPin={handleDesignAddElement}
+        onAddRegion={handleDesignAddRegion}
+        onAddStroke={handleDesignAddStroke}
+        onAddGuide={handleDesignAddGuide}
+        onMoveGuide={handleDesignMoveGuide}
+        onRemoveGuide={handleDesignRemoveLayer}
+        onHoverItem={(hoveredItemId) =>
+          applyDesignState((current) => ({ ...current, hoveredItemId }))
+        }
+        onSizeChange={(next) => {
+          designOverlaySizeRef.current = next;
+        }}
+      />
+      <DesignModeInspector
+        state={designMode}
+        expanded={designMode.showInspector}
+        onToggleExpanded={() =>
+          applyDesignState((current) => ({
+            ...current,
+            showInspector: !current.showInspector,
+          }))
+        }
+        onHoverItem={(hoveredItemId) =>
+          applyDesignState((current) => ({ ...current, hoveredItemId }))
+        }
+        onRemoveLayer={handleDesignRemoveLayer}
+        onReorderLayer={handleDesignReorderLayer}
+        onClearLayers={handleDesignClear}
+      />
+    </>
+  ) : null;
+  const otherPageOverlays = (
     <>
       {runtimeTabId &&
       desktopOverlay &&
@@ -1083,6 +1578,9 @@ export function PreviewView({
         pictureInPictureDisabled={
           showEmptyState || isUnreachable || (!isServerTab && !desktopOverlay?.hasWebContents)
         }
+        onToggleDesignMode={tabId ? handleToggleDesignMode : undefined}
+        designModeActive={designMode.active}
+        designModeDisabled={!tabId || showEmptyState || isUnreachable}
         onPickElement={previewBridge && tabId && !isServerTab ? handlePickElement : undefined}
         pickActive={pickActive}
         pickDisabled={!tabId || isUnreachable}
@@ -1140,6 +1638,36 @@ export function PreviewView({
         }
       />
 
+      {designModeVisible ? (
+        <DesignModeToolbar
+          tool={designMode.tool}
+          showRulers={designMode.showRulers}
+          showInspector={designMode.showInspector}
+          penColor={designMode.penColor}
+          penWidth={designMode.penWidth}
+          canUndo={designMode.past.length > 0}
+          canRedo={designMode.future.length > 0}
+          itemCount={designMode.layers.length}
+          canNativePickElement={Boolean(previewBridge && tabId && !isServerTab)}
+          onSelectTool={handleDesignSelectTool}
+          onTriggerNativePickElement={
+            previewBridge && tabId && !isServerTab ? handlePickElement : undefined
+          }
+          onToggleRulers={() =>
+            applyDesignState((current) => ({ ...current, showRulers: !current.showRulers }))
+          }
+          onToggleInspector={() =>
+            applyDesignState((current) => ({ ...current, showInspector: !current.showInspector }))
+          }
+          onPenColorChange={(penColor) => applyDesignState((current) => ({ ...current, penColor }))}
+          onPenWidthChange={(penWidth) => applyDesignState((current) => ({ ...current, penWidth }))}
+          onUndo={handleDesignUndo}
+          onRedo={handleDesignRedo}
+          onClear={handleDesignClear}
+          onClose={() => applyDesignState((current) => ({ ...current, active: false }))}
+        />
+      ) : null}
+
       <div ref={serverBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && isServerTab ? (
           <>
@@ -1180,14 +1708,17 @@ export function PreviewView({
                 }
                 visible={visible}
                 onFirstFrame={() => setServerStreamSettledTabId(runtimeTabId)}
+                onFramePainted={handleServerFramePainted}
                 onNoFrames={() => setServerStreamSettledTabId(runtimeTabId)}
                 onControl={(control) =>
                   setServerControlledTabId(control?.controller === "you" ? runtimeTabId : null)
                 }
+                onInspectElement={handleServerInspectElement}
                 onPopup={(popupTabId) => showPreviewPopup(threadRef, popupTabId, "panel")}
                 // Stays connected under the empty state so a URL picked there reaches the page.
                 className="absolute inset-0 h-full w-full"
               />
+              {designModeOverlays}
             </div>
           </>
         ) : runtimeTabId && snapshot && !showEmptyState ? (
@@ -1198,7 +1729,8 @@ export function PreviewView({
               visible={visible && !isUnreachable}
               className="absolute inset-0 h-full w-full"
             >
-              {pageOverlays}
+              {designModeOverlays}
+              {otherPageOverlays}
             </BrowserSurfaceSlot>
           ) : (
             <div className="flex h-full items-center justify-center p-8 text-center">
@@ -1221,7 +1753,14 @@ export function PreviewView({
         {snapshot && desktopOverlay ? (
           <ZoomIndicator zoomFactor={desktopOverlay.zoomFactor} />
         ) : null}
-        {desktopSlotShown ? null : pageOverlays}
+        {desktopSlotShown ? null : isServerTab ? (
+          otherPageOverlays
+        ) : (
+          <>
+            {designModeOverlays}
+            {otherPageOverlays}
+          </>
+        )}
         {navStatus._tag === "LoadFailed" && navStatus.download ? (
           <div className="absolute inset-0 z-10 bg-background">
             <ServerTabFileNotShown

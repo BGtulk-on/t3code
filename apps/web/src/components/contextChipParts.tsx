@@ -62,6 +62,9 @@ export function ContextChipPopover(props: {
   return (
     <Popover>
       <PopoverTrigger
+        openOnHover={props.kind === "preview-annotation"}
+        delay={150}
+        closeDelay={120}
         render={
           <ContextChip
             kind={props.kind}

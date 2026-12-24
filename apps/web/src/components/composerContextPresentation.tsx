@@ -541,22 +541,102 @@ function ComposerPreviewAnnotationDetails({
   const m = useMessages();
   const summary = previewAnnotationTooltip(annotation, m);
   const screenshotUrl = annotation.screenshot?.dataUrl || screenshot?.previewUrl;
+  const lineCounts = new Map<string, number>();
+  const commentEntries = annotation.comment
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("Design · ") && !/^R#\d+:/.test(line))
+    .map((line) => {
+      const count = (lineCounts.get(line) ?? 0) + 1;
+      lineCounts.set(line, count);
+      return { key: count === 1 ? line : `${line}#${count}`, line };
+    });
+  const hasLayers =
+    annotation.elements.length > 0 ||
+    annotation.regions.length > 0 ||
+    annotation.strokes.length > 0 ||
+    commentEntries.length > 0;
   return (
     <div className="overflow-hidden rounded-lg border border-border/70 bg-background/70">
       {screenshotUrl ? (
         <img
           src={screenshotUrl}
           alt={gt`Annotated preview crop`}
-          className="max-h-64 w-full border-border/70 border-b bg-muted object-contain"
+          className="max-h-56 w-full border-border/70 border-b bg-muted object-contain"
         />
       ) : (
         <div className="border-border/70 border-b bg-muted/40 px-3 py-2 text-secondary-label text-xs">
           <T>Screenshot unavailable</T>
         </div>
       )}
-      <div className="whitespace-pre-wrap wrap-break-word px-3 py-2.5 text-sm text-foreground">
-        {summary}
-      </div>
+      {hasLayers ? (
+        <div className="max-h-48 space-y-1.5 overflow-y-auto px-3 py-2.5">
+          <div className="text-2xs font-medium text-muted-foreground">
+            <T>Layers</T>
+          </div>
+          <div className="space-y-1 text-xs">
+            {annotation.elements.map((target, index) => (
+              <div
+                key={target.id}
+                className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1"
+              >
+                <span className="truncate font-medium text-foreground">
+                  {target.element.componentName ?? target.element.tagName ?? `E${index + 1}`}
+                </span>
+                <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                  {target.rect.width > 0
+                    ? `${target.rect.width} × ${target.rect.height}`
+                    : `${target.rect.x}, ${target.rect.y}`}
+                </span>
+              </div>
+            ))}
+            {annotation.regions.map((region, index) => (
+              <div
+                key={region.id}
+                className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1"
+              >
+                <span className="truncate font-medium text-foreground">
+                  {gt`Range`} #{index + 1}
+                </span>
+                <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                  {region.rect.width} × {region.rect.height}
+                </span>
+              </div>
+            ))}
+            {annotation.strokes.map((stroke, index) => (
+              <div
+                key={stroke.id}
+                className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1"
+              >
+                <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                  <span
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: stroke.color }}
+                  />
+                  <span className="truncate">
+                    {gt`Pen stroke`} #{index + 1}
+                  </span>
+                </span>
+                <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                  {stroke.width}px
+                </span>
+              </div>
+            ))}
+            {commentEntries.map((entry) => (
+              <div
+                key={entry.key}
+                className="truncate rounded bg-muted/40 px-2 py-1 font-mono text-3xs text-muted-foreground"
+              >
+                {entry.line}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="whitespace-pre-wrap wrap-break-word px-3 py-2.5 text-sm text-foreground">
+          {summary}
+        </div>
+      )}
     </div>
   );
 }

@@ -109,6 +109,13 @@ export type PreviewStreamInput =
   | { readonly type: "reload"; readonly ignoreCache?: boolean }
   | { readonly type: "stopLoading" }
   | { readonly type: "probe"; readonly x: number; readonly y: number }
+  | {
+      readonly type: "inspectElement";
+      readonly requestId: number;
+      readonly x: number;
+      readonly y: number;
+      readonly includeSnap?: boolean;
+    }
   | { readonly type: "selectMenu"; readonly id: string; readonly index: number };
 
 export interface PreviewStreamDownload {
@@ -193,6 +200,43 @@ export interface PreviewStreamProbe {
   readonly editable: boolean;
 }
 
+export interface PreviewStreamInspectedElement {
+  readonly tagName: string;
+  readonly componentName: string | null;
+  readonly selector: string | null;
+  readonly htmlPreview: string;
+  readonly styles: string;
+  readonly source: {
+    readonly fileName: string;
+    readonly lineNumber: number | null;
+    readonly columnNumber: number | null;
+  } | null;
+  readonly rect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+export interface PreviewStreamSnapTarget {
+  readonly edge: "left" | "right" | "top" | "bottom" | "center";
+  readonly value: number;
+  readonly rect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+export interface PreviewStreamInspectResult {
+  readonly requestId: number;
+  readonly element: PreviewStreamInspectedElement | null;
+  readonly snapX: PreviewStreamSnapTarget | null;
+  readonly snapY: PreviewStreamSnapTarget | null;
+}
+
 export interface PreviewStreamPointer {
   readonly phase: "move" | "click";
   readonly x: number;
@@ -228,6 +272,7 @@ export interface PreviewStreamEvents {
   readonly onFrame: (jpeg: ArrayBuffer) => void;
   readonly onViewport: (viewport: PreviewStreamViewport) => void;
   readonly onProbe?: (probe: PreviewStreamProbe) => void;
+  readonly onInspectElement?: (result: PreviewStreamInspectResult) => void;
   readonly onPointer?: (pointer: PreviewStreamPointer) => void;
   readonly onControl?: (control: PreviewStreamControl) => void;
   readonly onClipboard?: (text: string) => void;
@@ -358,6 +403,10 @@ export function createPreviewStreamClient(
         tabId,
         options,
         selectedIndex,
+        requestId,
+        element,
+        snapX,
+        snapY,
         message: reason,
       } = message as Record<string, unknown>;
       if (type === "frameCapSupported") {
@@ -430,6 +479,25 @@ export function createPreviewStreamClient(
         typeof editable === "boolean"
       ) {
         events.onProbe?.({ x, y, editable });
+      } else if (type === "inspectElement" && typeof requestId === "number") {
+        const inspected =
+          element && typeof element === "object" && "tagName" in element && "rect" in element
+            ? (element as PreviewStreamInspectedElement)
+            : null;
+        const parsedSnapX =
+          snapX && typeof snapX === "object" && "edge" in snapX && "rect" in snapX
+            ? (snapX as PreviewStreamSnapTarget)
+            : null;
+        const parsedSnapY =
+          snapY && typeof snapY === "object" && "edge" in snapY && "rect" in snapY
+            ? (snapY as PreviewStreamSnapTarget)
+            : null;
+        events.onInspectElement?.({
+          requestId,
+          element: inspected,
+          snapX: parsedSnapX,
+          snapY: parsedSnapY,
+        });
       } else if (
         type === "control" &&
         typeof canOperate === "boolean" &&
@@ -491,7 +559,12 @@ export function createPreviewStreamClient(
     send: (input) => {
       if (socket?.readyState !== WebSocket.OPEN) return false;
       if (!control?.canOperate) return false;
-      if (input.type !== "takeControl" && control.controller !== "you") return false;
+      if (
+        input.type !== "takeControl" &&
+        input.type !== "inspectElement" &&
+        control.controller !== "you"
+      )
+        return false;
       socket.send(JSON.stringify(input));
       return true;
     },

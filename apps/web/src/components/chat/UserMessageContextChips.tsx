@@ -222,6 +222,45 @@ function UserMessagePullRequestContextChip(props: {
   );
 }
 
+function extractElementSwatchColor(htmlPreview: string, styles?: string): string | null {
+  const fillMatch = /\bfill=["']([^"']+)["']/i.exec(htmlPreview);
+  if (fillMatch?.[1] && fillMatch[1] !== "none" && fillMatch[1] !== "transparent") {
+    return fillMatch[1];
+  }
+  if (styles) {
+    const bgMatch = /background-color:\s*([^;]+)/i.exec(styles);
+    if (bgMatch?.[1] && bgMatch[1] !== "rgba(0, 0, 0, 0)" && bgMatch[1] !== "transparent") {
+      return bgMatch[1].trim();
+    }
+    const colorMatch = /(?:^|;\s*)color:\s*([^;]+)/i.exec(styles);
+    if (colorMatch?.[1]) return colorMatch[1].trim();
+  }
+  return null;
+}
+
+function extractReadableElementText(tagName: string, htmlPreview: string): string | null {
+  const lower = tagName.toLowerCase();
+  if (
+    lower === "svg" ||
+    lower === "path" ||
+    lower === "circle" ||
+    lower === "ellipse" ||
+    lower === "rect" ||
+    lower === "polygon" ||
+    lower === "polyline" ||
+    lower === "line" ||
+    lower === "g"
+  ) {
+    return null;
+  }
+  const text = htmlPreview
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length === 0) return null;
+  return text.length > 64 ? `${text.slice(0, 64)}…` : text;
+}
+
 function UserMessagePreviewAnnotationDetails(props: {
   record: Extract<KnownComposerContextRecord, { kind: "preview-annotation" }>;
   image: ChatImageAttachment | null;
@@ -263,7 +302,7 @@ function UserMessagePreviewAnnotationDetails(props: {
         </div>
         {props.record.comment ? (
           <div
-            className="mt-1 whitespace-pre-wrap wrap-break-word text-sm"
+            className="mt-1 whitespace-pre-wrap wrap-break-word font-mono text-2xs text-muted-foreground"
             dir={textDirection(props.record.comment)}
           >
             {props.record.comment}
@@ -283,29 +322,57 @@ function UserMessagePreviewAnnotationDetails(props: {
           ) : null}
         </div>
         {visibleElements.length > 0 ? (
-          <div className="mt-2 space-y-2 border-t border-border/60 pt-2">
-            {visibleElements.map((element) => {
+          <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+            {visibleElements.map((element, index) => {
               const source = element.source;
               const sourceLabel = source?.fileName
                 ? `${source.fileName}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
                 : null;
+              const swatchColor = extractElementSwatchColor(
+                element.htmlPreview ?? "",
+                element.styles,
+              );
+              const readableText = extractReadableElementText(
+                element.tagName,
+                element.htmlPreview ?? "",
+              );
+              const primaryLabel = element.componentName
+                ? `${element.componentName} · ${element.tagName}`
+                : element.selector || `<${element.tagName}>`;
               return (
                 <div
                   key={`${element.selector}\u0000${element.tagName}\u0000${sourceLabel ?? ""}\u0000${element.htmlPreview}`}
-                  className="min-w-0"
+                  className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-muted/40 px-2 py-1.5 text-xs"
                 >
-                  <div className="flex min-w-0 items-center gap-2 text-xs">
-                    <code className="truncate text-message-foreground">
-                      {element.selector || `<${element.tagName}>`}
-                    </code>
-                    {sourceLabel ? (
-                      <span className="ml-auto shrink-0 text-secondary-label">{sourceLabel}</span>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary px-1 font-mono text-4xs font-semibold text-primary-foreground">
+                      E{index + 1}
+                    </span>
+                    {swatchColor ? (
+                      <span
+                        className="size-3 shrink-0 rounded-full border border-border"
+                        style={{ backgroundColor: swatchColor }}
+                      />
                     ) : null}
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-2xs font-medium text-message-foreground">
+                        {primaryLabel}
+                      </div>
+                      {readableText ? (
+                        <div className="truncate text-3xs text-secondary-label" dir="auto">
+                          {readableText}
+                        </div>
+                      ) : swatchColor ? (
+                        <div className="truncate font-mono text-3xs text-secondary-label">
+                          {swatchColor}
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                  {element.htmlPreview?.trim() ? (
-                    <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/60 px-2 py-1.5 text-3xs leading-relaxed">
-                      {element.htmlPreview.trim()}
-                    </pre>
+                  {sourceLabel ? (
+                    <span className="shrink-0 font-mono text-3xs text-secondary-label" dir="ltr">
+                      {sourceLabel}
+                    </span>
                   ) : null}
                 </div>
               );

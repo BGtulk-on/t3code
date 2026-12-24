@@ -183,6 +183,7 @@ const sleepUntil = (deadline: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now())));
 
 const EDITABLE_AT_POINT_SCRIPT = rawAsset("preview/editableAtPoint.raw.js");
+const INSPECT_ELEMENT_AT_POINT_SCRIPT = rawAsset("preview/inspectElementAtPoint.raw.js");
 // Larger selects keep the real press: their options would not fit the 8 MB viewer socket bound.
 const SELECT_MENU_OPTION_LIMIT = 10_000;
 const SELECT_MENU_LABEL_LIMIT = 150;
@@ -264,6 +265,48 @@ export type ServerBrowserViewerOutput =
       readonly x: number;
       readonly y: number;
       readonly editable: boolean;
+    }
+  | {
+      readonly _tag: "inspectElement";
+      readonly requestId: number;
+      readonly element: {
+        readonly tagName: string;
+        readonly componentName: string | null;
+        readonly selector: string | null;
+        readonly htmlPreview: string;
+        readonly styles: string;
+        readonly source: {
+          readonly fileName: string;
+          readonly lineNumber: number | null;
+          readonly columnNumber: number | null;
+        } | null;
+        readonly rect: {
+          readonly x: number;
+          readonly y: number;
+          readonly width: number;
+          readonly height: number;
+        };
+      } | null;
+      readonly snapX: {
+        readonly edge: "left" | "center" | "right";
+        readonly value: number;
+        readonly rect: {
+          readonly x: number;
+          readonly y: number;
+          readonly width: number;
+          readonly height: number;
+        };
+      } | null;
+      readonly snapY: {
+        readonly edge: "top" | "center" | "bottom";
+        readonly value: number;
+        readonly rect: {
+          readonly x: number;
+          readonly y: number;
+          readonly width: number;
+          readonly height: number;
+        };
+      } | null;
     }
   | { readonly _tag: "clipboard"; readonly text: string }
   | {
@@ -368,6 +411,13 @@ interface ViewerState {
   readonly resume: () => Promise<void>;
   paused: boolean;
   scrolledAt: number;
+  inspectInFlight: boolean;
+  pendingInspect: {
+    readonly x: number;
+    readonly y: number;
+    readonly requestId: number;
+    readonly includeSnap: boolean;
+  } | null;
 
   requestedSize: { width: number; height: number; order: number } | null;
 }
@@ -3955,6 +4005,8 @@ const make = Effect.gen(function* () {
       resume: () => startScreencast(screencastScale),
       paused: streamPaused,
       scrolledAt: 0,
+      inspectInFlight: false,
+      pendingInspect: null,
       requestedSize: null,
     };
     yield* Effect.acquireRelease(
@@ -3985,6 +4037,7 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         viewerClosed = true;
+        viewer.pendingInspect = null;
         if (settleTimer !== null) clearTimeout(settleTimer);
         settleTimer = null;
       }),
@@ -4134,6 +4187,84 @@ const make = Effect.gen(function* () {
               });
               broadcastControl(tab);
               await releasing;
+            } else if (message.type === "inspectElement") {
+              const req = {
+                x: num(message.x),
+                y: num(message.y),
+                requestId: num(message.requestId),
+                includeSnap: Boolean(message.includeSnap),
+              };
+              if (viewer.inspectInFlight) {
+                viewer.pendingInspect = req;
+                return;
+              }
+              viewer.inspectInFlight = true;
+              let next: typeof req | null = req;
+              try {
+                while (next && !viewerClosed && !tab.closing) {
+                  const current = next;
+                  next = null;
+                  if (tab.control.controller === null && tab.control.agentId !== null) {
+                    viewer.push({
+                      _tag: "inspectElement",
+                      requestId: current.requestId,
+                      element: null,
+                      snapX: null,
+                      snapY: null,
+                    });
+                  } else {
+                    const result = await session
+                      .send("Runtime.evaluate", {
+                        expression: `(${INSPECT_ELEMENT_AT_POINT_SCRIPT})(${current.x}, ${current.y}, ${current.includeSnap})`,
+                        returnByValue: true,
+                      })
+                      .catch(() => null);
+                    if (viewerClosed || tab.closing) break;
+                    const value = result?.result?.value as
+                      | {
+                          readonly element?: Extract<
+                            ServerBrowserViewerOutput,
+                            { readonly _tag: "inspectElement" }
+                          >["element"];
+                          readonly snapX?: Extract<
+                            ServerBrowserViewerOutput,
+                            { readonly _tag: "inspectElement" }
+                          >["snapX"];
+                          readonly snapY?: Extract<
+                            ServerBrowserViewerOutput,
+                            { readonly _tag: "inspectElement" }
+                          >["snapY"];
+                        }
+                      | null
+                      | undefined;
+                    const element =
+                      value &&
+                      typeof value === "object" &&
+                      value.element &&
+                      typeof value.element === "object" &&
+                      "tagName" in value.element &&
+                      "rect" in value.element
+                        ? value.element
+                        : null;
+                    const snapX =
+                      value && typeof value === "object" && value.snapX ? value.snapX : null;
+                    const snapY =
+                      value && typeof value === "object" && value.snapY ? value.snapY : null;
+                    viewer.push({
+                      _tag: "inspectElement",
+                      requestId: current.requestId,
+                      element,
+                      snapX,
+                      snapY,
+                    });
+                  }
+                  next = viewer.pendingInspect;
+                  viewer.pendingInspect = null;
+                }
+              } finally {
+                viewer.inspectInFlight = false;
+                viewer.pendingInspect = null;
+              }
             } else if (
               message.type === "dialog" &&
               tab.control.controller === viewer.id &&

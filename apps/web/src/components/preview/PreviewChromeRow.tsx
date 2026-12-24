@@ -5,6 +5,7 @@ import {
   Camera,
   ExternalLink,
   MousePointerClick,
+  PencilRuler,
   PictureInPicture2,
 } from "lucide-react";
 import {
@@ -48,6 +49,9 @@ interface Props {
   pickActive?: boolean | undefined;
   pickDisabled?: boolean | undefined;
   pickDisabledReason?: string | undefined;
+  onToggleDesignMode?: (() => void) | undefined;
+  designModeActive?: boolean | undefined;
+  designModeDisabled?: boolean | undefined;
   trailingActions?: ReactNode;
   leadingActions?: ReactNode;
 }
@@ -78,6 +82,9 @@ export function PreviewChromeRow({
   pickActive,
   pickDisabled,
   pickDisabledReason,
+  onToggleDesignMode,
+  designModeActive,
+  designModeDisabled,
   trailingActions,
   leadingActions,
 }: Props) {
@@ -225,6 +232,26 @@ export function PreviewChromeRow({
           ) : null}
         </InputGroup>
 
+        {onToggleDesignMode ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                variant={designModeActive ? "secondary" : "ghost"}
+                size="icon-xs"
+                onClick={designModeDisabled ? undefined : onToggleDesignMode}
+                disabled={designModeDisabled}
+                aria-label={designModeActive ? gt`Exit Design Mode` : gt`Design Mode`}
+                aria-pressed={designModeActive ? "true" : "false"}
+                type="button"
+              />
+            }
+            label={
+              designModeActive ? gt`Exit Design Mode` : gt`Design Mode · Select, range, pen & ruler`
+            }
+          >
+            <PencilRuler className={cn(designModeActive && "text-primary")} />
+          </SharedTooltipTrigger>
+        ) : null}
         {onPickElement ? (
           <SharedTooltipTrigger
             render={
