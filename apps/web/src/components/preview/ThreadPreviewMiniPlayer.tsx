@@ -1,10 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { previewPdfAssetUrl } from "@t3tools/shared/preview";
 import { useEnvironmentHttpBaseUrl } from "~/state/environments";
-import { PanelRightIcon, PictureInPicture2, XIcon } from "lucide-react";
+import { PanelRightIcon, PencilRuler, PictureInPicture2, XIcon } from "lucide-react";
 import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -51,6 +52,7 @@ import { useDeviceState } from "~/state/device";
 import { deviceStreamScreenAtom } from "../device/deviceStreamScreen";
 import { DeviceStreamView } from "../device/DeviceStreamView";
 import { previewBridge } from "./previewBridge";
+import { useDesignModeStore } from "./designMode/designModeStore";
 import { PreviewUnreachable } from "./PreviewUnreachable";
 import { showPreviewPopup } from "./showPreviewPopup";
 import {
@@ -146,6 +148,12 @@ function BrowserMiniPlayer({
     useRightPanelStore.getState().openBrowser(hostRef, tabId);
   };
 
+  const openDesignModeInPanel = () => {
+    const tabKey = `${scopedThreadKey(hostRef)}:${tabId}`;
+    useDesignModeStore.getState().setTabActive(tabKey, true);
+    openInPanel();
+  };
+
   const toggleNativePictureInPicture = async () => {
     try {
       if (serverTab) {
@@ -191,25 +199,43 @@ function BrowserMiniPlayer({
       recording={recording}
       onOpenInPanel={foreign ? undefined : openInPanel}
       pillActions={
-        canPopOut ? (
-          <SharedTooltipTrigger
-            render={
-              <Button
-                variant={poppedOut ? "secondary" : "ghost"}
-                size="icon-xs"
-                aria-label={
-                  poppedOut ? gt`Close popped-out preview` : gt`Pop preview into separate window`
-                }
-                disabled={!serverTab && !desktopOverlay?.hasWebContents}
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={toggleNativePictureInPicture}
-              />
-            }
-            label={poppedOut ? gt`Close separate window` : gt`Pop into separate window`}
-          >
-            <PictureInPicture2 />
-          </SharedTooltipTrigger>
-        ) : null
+        <>
+          {!foreign && !loadFailed ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={gt`Open Design Mode in side panel`}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={openDesignModeInPanel}
+                />
+              }
+              label={gt`Design Mode in side panel`}
+            >
+              <PencilRuler />
+            </SharedTooltipTrigger>
+          ) : null}
+          {canPopOut ? (
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant={poppedOut ? "secondary" : "ghost"}
+                  size="icon-xs"
+                  aria-label={
+                    poppedOut ? gt`Close popped-out preview` : gt`Pop preview into separate window`
+                  }
+                  disabled={!serverTab && !desktopOverlay?.hasWebContents}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={toggleNativePictureInPicture}
+                />
+              }
+              label={poppedOut ? gt`Close separate window` : gt`Pop into separate window`}
+            >
+              <PictureInPicture2 />
+            </SharedTooltipTrigger>
+          ) : null}
+        </>
       }
     >
       {(frame) =>

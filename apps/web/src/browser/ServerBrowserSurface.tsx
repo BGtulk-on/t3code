@@ -8,6 +8,7 @@ import {
   type PreviewStreamDownload,
   type PreviewStreamFileChooser,
   type PreviewStreamInspectedElement,
+  type PreviewStreamScroll,
   type PreviewStreamSnapTarget,
   uploadPreviewStreamFiles,
   type PreviewStreamInput,
@@ -284,6 +285,7 @@ export function ServerBrowserSurface(props: {
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
   readonly onControlBarHeight?: (height: number) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
+  readonly onScroll?: (scroll: { readonly x: number; readonly y: number }) => void;
   readonly onInspectElement?: (hit: ServerBrowserInspectedHit) => void;
   readonly onPopup?: (tabId: string) => void;
   readonly className?: string;
@@ -303,6 +305,7 @@ export function ServerBrowserSurface(props: {
     onViewport,
     onControlBarHeight,
     onControl,
+    onScroll,
     onInspectElement,
     onPopup,
     className,
@@ -399,6 +402,9 @@ export function ServerBrowserSurface(props: {
   );
   const controlBarResized = useEffectEvent((height: number) => onControlBarHeight?.(height));
   const controlChanged = useEffectEvent((next: PreviewStreamControl | null) => onControl?.(next));
+  const scrollChanged = useEffectEvent((scroll: { readonly x: number; readonly y: number }) =>
+    onScroll?.(scroll),
+  );
   const elementInspected = useEffectEvent((hit: ServerBrowserInspectedHit) =>
     onInspectElement?.(hit),
   );
@@ -683,6 +689,18 @@ export function ServerBrowserSurface(props: {
           probeRef.current = null;
           if (result.editable) inputRef.current?.focus({ preventScroll: true });
           else inputRef.current?.blur();
+        },
+        onScroll: (scroll: PreviewStreamScroll) => {
+          const imageRect = getCanvasImageRect(canvasRef.current, hasFrameRef.current);
+          const viewport = viewportRef.current;
+          const scaleX =
+            imageRect && viewport && viewport.width > 0 ? imageRect.width / viewport.width : 1;
+          const scaleY =
+            imageRect && viewport && viewport.height > 0 ? imageRect.height / viewport.height : 1;
+          scrollChanged({
+            x: Math.round(scroll.scrollX * scaleX),
+            y: Math.round(scroll.scrollY * scaleY),
+          });
         },
         onInspectElement: (result) => {
           const snapXRect = result.snapX

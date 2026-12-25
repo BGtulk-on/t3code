@@ -40,6 +40,7 @@ interface Props {
   readonly state: DesignModeState;
   readonly pageUrl: string;
   readonly pageTitle: string | null;
+  readonly scrollOffset: { readonly x: number; readonly y: number };
   readonly hoveredElement: DesignModeHoveredElement | null;
   readonly cancelDraftRef?: { current: (() => boolean) | null } | undefined;
   readonly onInspectClientPoint?:
@@ -82,6 +83,7 @@ export function DesignModeOverlay({
   state,
   pageUrl,
   pageTitle,
+  scrollOffset,
   hoveredElement,
   cancelDraftRef,
   onInspectClientPoint,
@@ -226,8 +228,8 @@ export function DesignModeOverlay({
           ? Math.round(freshContainerRect.top)
           : overlayOrigin.top;
         const pinRect: PreviewAnnotationRect = {
-          x: Math.round(hoveredElement.clientRect.x - originLeft),
-          y: Math.round(hoveredElement.clientRect.y - originTop),
+          x: Math.round(hoveredElement.clientRect.x - originLeft) + scrollOffset.x,
+          y: Math.round(hoveredElement.clientRect.y - originTop) + scrollOffset.y,
           width: Math.round(hoveredElement.clientRect.width),
           height: Math.round(hoveredElement.clientRect.height),
         };
@@ -267,7 +269,7 @@ export function DesignModeOverlay({
       onAddElementPin({
         id: randomUUID(),
         label: `E${nextIndex}`,
-        rect: { x: point.x, y: point.y, width: 0, height: 0 },
+        rect: { x: point.x + scrollOffset.x, y: point.y + scrollOffset.y, width: 0, height: 0 },
       });
       return;
     }
@@ -343,28 +345,41 @@ export function DesignModeOverlay({
     if (draft.kind === "range") {
       const rect = normalizeRect(draft.start, draft.current);
       if (rect.width >= MIN_DRAG_PX && rect.height >= MIN_DRAG_PX) {
-        onAddRegion({ id: randomUUID(), rect });
+        onAddRegion({
+          id: randomUUID(),
+          rect: {
+            x: rect.x + scrollOffset.x,
+            y: rect.y + scrollOffset.y,
+            width: rect.width,
+            height: rect.height,
+          },
+        });
       }
     } else if (draft.kind === "pen") {
       if (draft.points.length >= 2) {
+        const docPoints = draft.points.map((pt) => ({
+          x: pt.x + scrollOffset.x,
+          y: pt.y + scrollOffset.y,
+        }));
         onAddStroke({
           id: randomUUID(),
           color: state.penColor,
           width: state.penWidth,
-          points: draft.points,
-          bounds: computeStrokeBounds(draft.points),
+          points: docPoints,
+          bounds: computeStrokeBounds(docPoints),
         });
       }
     } else if (draft.kind === "guide") {
+      const scrollAxis = draft.axis === "horizontal" ? scrollOffset.y : scrollOffset.x;
       if (draft.position <= DESIGN_MODE_RULER_SIZE) {
         if (draft.existingId) onRemoveGuide(draft.existingId);
       } else if (draft.existingId) {
-        onMoveGuide(draft.existingId, draft.position);
+        onMoveGuide(draft.existingId, draft.position + scrollAxis);
       } else {
         onAddGuide({
           id: randomUUID(),
           axis: draft.axis,
-          position: draft.position,
+          position: draft.position + scrollAxis,
         });
       }
     }
@@ -600,7 +615,8 @@ export function DesignModeOverlay({
           {/* Placed alignment guides (draggable to reposition, snap to elements, double-click or drag to ruler to remove) */}
           {guides.map((guide) => {
             const isDraggingThis = draftGuide?.existingId === guide.id;
-            const pos = isDraggingThis ? draftGuide.position : guide.position;
+            const scrollAxis = guide.axis === "horizontal" ? scrollOffset.y : scrollOffset.x;
+            const pos = isDraggingThis ? draftGuide.position : guide.position - scrollAxis;
             const snappedEdge = isDraggingThis ? draftGuide.snappedEdge : null;
             const highlighted = state.hoveredItemId === guide.id || isDraggingThis;
             return guide.axis === "horizontal" ? (
@@ -751,26 +767,104 @@ export function DesignModeOverlay({
       ) : null}
 
       {/* Isolated annotation layer stack below guides (z-20) and rulers (z-30) */}
-      <div className="pointer-events-none absolute inset-0 z-10 isolate">
-        {/* SVG layer for pen strokes */}
-        <svg className="pointer-events-none absolute inset-0 h-full w-full">
-          {strokes.map((stroke) => {
-            const highlighted = state.hoveredItemId === stroke.id;
+      <div className="pointer-events-none absolute inset-0 z-10 isolate overflow-hidden">
+        {/* Scroll-anchored document-space layer container */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{ transform: `translate(${-scrollOffset.x}px, ${-scrollOffset.y}px)` }}
+        >
+          {/* SVG layer for saved pen strokes */}
+          <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
+            {strokes.map((stroke) => {
+              const highlighted = state.hoveredItemId === stroke.id;
+              return (
+                <path
+                  key={stroke.id}
+                  d={strokePointsToSvgPath(stroke.points)}
+                  fill="none"
+                  stroke={stroke.color}
+                  strokeWidth={highlighted ? stroke.width + 2 : stroke.width}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={highlighted ? 1 : 0.92}
+                />
+              );
+            })}
+          </svg>
+
+          {/* Saved custom range selections */}
+          {regions.map((region, index) => {
+            const highlighted = state.hoveredItemId === region.id;
             return (
-              <path
-                key={stroke.id}
-                d={strokePointsToSvgPath(stroke.points)}
-                fill="none"
-                stroke={stroke.color}
-                strokeWidth={highlighted ? stroke.width + 2 : stroke.width}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                opacity={highlighted ? 1 : 0.92}
-              />
+              <div
+                key={region.id}
+                onPointerEnter={() => onHoverItem(region.id)}
+                onPointerLeave={() => onHoverItem(null)}
+                className={cn(
+                  "pointer-events-none absolute rounded-xs border-2 border-dashed border-info bg-info/10 transition-colors",
+                  highlighted && "border-solid bg-info/20",
+                )}
+                style={{
+                  left: region.rect.x,
+                  top: region.rect.y,
+                  width: region.rect.width,
+                  height: region.rect.height,
+                  zIndex: zIndexById.get(region.id),
+                }}
+              >
+                <span className="absolute -top-2.5 -left-2.5 flex size-5 items-center justify-center rounded-full bg-info font-mono text-3xs font-semibold text-white shadow-xs">
+                  {index + 1}
+                </span>
+                <span className="absolute right-1 bottom-1 rounded bg-info/90 px-1 py-0.5 font-mono text-4xs font-medium text-white">
+                  {region.rect.width} × {region.rect.height}
+                </span>
+              </div>
             );
           })}
 
-          {draft?.kind === "pen" ? (
+          {/* Saved element pins */}
+          {elements.map((pin, index) => {
+            const highlighted = state.hoveredItemId === pin.id;
+            const hasBox = pin.rect.width > 2 && pin.rect.height > 2;
+            return hasBox ? (
+              <div
+                key={pin.id}
+                className={cn(
+                  "pointer-events-none absolute rounded-xs border-2 border-primary bg-primary/12",
+                  highlighted && "bg-primary/25",
+                )}
+                style={{
+                  left: pin.rect.x,
+                  top: pin.rect.y,
+                  width: pin.rect.width,
+                  height: pin.rect.height,
+                  zIndex: zIndexById.get(pin.id),
+                }}
+              >
+                <span className="absolute -top-2.5 -left-2.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 font-mono text-3xs font-semibold text-primary-foreground shadow-xs">
+                  E{index + 1}
+                </span>
+              </div>
+            ) : (
+              <div
+                key={pin.id}
+                className={cn(
+                  "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2",
+                  highlighted && "scale-115",
+                )}
+                style={{ left: pin.rect.x, top: pin.rect.y, zIndex: zIndexById.get(pin.id) }}
+              >
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full border border-background/80 bg-primary px-1 font-mono text-3xs font-semibold text-primary-foreground shadow-sm">
+                  E{index + 1}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Viewport-space live draft pen stroke */}
+        {draft?.kind === "pen" ? (
+          <svg className="pointer-events-none absolute inset-0 h-full w-full">
             <path
               d={strokePointsToSvgPath(draft.points)}
               fill="none"
@@ -779,38 +873,8 @@ export function DesignModeOverlay({
               strokeLinecap="round"
               strokeLinejoin="round"
             />
-          ) : null}
-        </svg>
-
-        {/* Saved custom range selections */}
-        {regions.map((region, index) => {
-          const highlighted = state.hoveredItemId === region.id;
-          return (
-            <div
-              key={region.id}
-              onPointerEnter={() => onHoverItem(region.id)}
-              onPointerLeave={() => onHoverItem(null)}
-              className={cn(
-                "pointer-events-none absolute rounded-xs border-2 border-dashed border-info bg-info/10 transition-colors",
-                highlighted && "border-solid bg-info/20",
-              )}
-              style={{
-                left: region.rect.x,
-                top: region.rect.y,
-                width: region.rect.width,
-                height: region.rect.height,
-                zIndex: zIndexById.get(region.id),
-              }}
-            >
-              <span className="absolute -top-2.5 -left-2.5 flex size-5 items-center justify-center rounded-full bg-info font-mono text-3xs font-semibold text-white shadow-xs">
-                {index + 1}
-              </span>
-              <span className="absolute right-1 bottom-1 rounded bg-info/90 px-1 py-0.5 font-mono text-4xs font-medium text-white">
-                {region.rect.width} × {region.rect.height}
-              </span>
-            </div>
-          );
-        })}
+          </svg>
+        ) : null}
 
         {/* Live drag range selection */}
         {draftRangeRect ? (
@@ -856,45 +920,6 @@ export function DesignModeOverlay({
             </div>
           </div>
         ) : null}
-
-        {/* Saved element pins */}
-        {elements.map((pin, index) => {
-          const highlighted = state.hoveredItemId === pin.id;
-          const hasBox = pin.rect.width > 2 && pin.rect.height > 2;
-          return hasBox ? (
-            <div
-              key={pin.id}
-              className={cn(
-                "pointer-events-none absolute rounded-xs border-2 border-primary bg-primary/12",
-                highlighted && "bg-primary/25",
-              )}
-              style={{
-                left: pin.rect.x,
-                top: pin.rect.y,
-                width: pin.rect.width,
-                height: pin.rect.height,
-                zIndex: zIndexById.get(pin.id),
-              }}
-            >
-              <span className="absolute -top-2.5 -left-2.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 font-mono text-3xs font-semibold text-primary-foreground shadow-xs">
-                E{index + 1}
-              </span>
-            </div>
-          ) : (
-            <div
-              key={pin.id}
-              className={cn(
-                "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2",
-                highlighted && "scale-115",
-              )}
-              style={{ left: pin.rect.x, top: pin.rect.y, zIndex: zIndexById.get(pin.id) }}
-            >
-              <span className="flex h-5 min-w-5 items-center justify-center rounded-full border border-background/80 bg-primary px-1 font-mono text-3xs font-semibold text-primary-foreground shadow-sm">
-                E{index + 1}
-              </span>
-            </div>
-          );
-        })}
       </div>
     </div>
   );

@@ -267,6 +267,11 @@ export type ServerBrowserViewerOutput =
       readonly editable: boolean;
     }
   | {
+      readonly _tag: "scroll";
+      readonly scrollX: number;
+      readonly scrollY: number;
+    }
+  | {
       readonly _tag: "inspectElement";
       readonly requestId: number;
       readonly element: {
@@ -418,6 +423,8 @@ interface ViewerState {
     readonly requestId: number;
     readonly includeSnap: boolean;
   } | null;
+  lastScrollX: number;
+  lastScrollY: number;
 
   requestedSize: { width: number; height: number; order: number } | null;
 }
@@ -3581,6 +3588,22 @@ const make = Effect.gen(function* () {
     viewer.push({ _tag: "selectMenu", id: viewer.selectMenu.id, ...menu });
   };
 
+  const pushScrollIfChanged = async (session: CDPSession, viewer: ViewerState) => {
+    const res = await session
+      .send("Runtime.evaluate", {
+        expression: "({x:Math.round(window.scrollX||0),y:Math.round(window.scrollY||0)})",
+        returnByValue: true,
+      })
+      .catch(() => null);
+    const val = res?.result?.value as { readonly x?: unknown; readonly y?: unknown } | null;
+    if (!val || typeof val.x !== "number" || typeof val.y !== "number") return;
+    if (val.x !== viewer.lastScrollX || val.y !== viewer.lastScrollY) {
+      viewer.lastScrollX = val.x;
+      viewer.lastScrollY = val.y;
+      viewer.push({ _tag: "scroll", scrollX: val.x, scrollY: val.y });
+    }
+  };
+
   const dispatchViewerInput = async (
     tab: ServerTab,
     session: CDPSession,
@@ -3657,6 +3680,7 @@ const make = Effect.gen(function* () {
           deltaY: num(message.deltaY),
           modifiers,
         });
+        void pushScrollIfChanged(session, viewer);
         return;
       case "key": {
         const key = typeof message.key === "string" ? message.key : "";
@@ -4007,6 +4031,8 @@ const make = Effect.gen(function* () {
       scrolledAt: 0,
       inspectInFlight: false,
       pendingInspect: null,
+      lastScrollX: 0,
+      lastScrollY: 0,
       requestedSize: null,
     };
     yield* Effect.acquireRelease(
@@ -4257,6 +4283,7 @@ const make = Effect.gen(function* () {
                       snapX,
                       snapY,
                     });
+                    void pushScrollIfChanged(session, viewer);
                   }
                   next = viewer.pendingInspect;
                   viewer.pendingInspect = null;

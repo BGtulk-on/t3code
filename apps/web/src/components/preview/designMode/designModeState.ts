@@ -25,10 +25,36 @@ export interface DesignModeGuide {
 }
 
 export type DesignModeLayer =
-  | { readonly kind: "element"; readonly id: string; readonly pin: DesignModeElementPin }
-  | { readonly kind: "region"; readonly id: string; readonly region: PreviewAnnotationRegionTarget }
-  | { readonly kind: "stroke"; readonly id: string; readonly stroke: PreviewAnnotationStrokeTarget }
-  | { readonly kind: "guide"; readonly id: string; readonly guide: DesignModeGuide };
+  | {
+      readonly kind: "element";
+      readonly id: string;
+      readonly viewKey?: string;
+      readonly pin: DesignModeElementPin;
+    }
+  | {
+      readonly kind: "region";
+      readonly id: string;
+      readonly viewKey?: string;
+      readonly region: PreviewAnnotationRegionTarget;
+    }
+  | {
+      readonly kind: "stroke";
+      readonly id: string;
+      readonly viewKey?: string;
+      readonly stroke: PreviewAnnotationStrokeTarget;
+    }
+  | {
+      readonly kind: "guide";
+      readonly id: string;
+      readonly viewKey?: string;
+      readonly guide: DesignModeGuide;
+    };
+
+export function designModeViewKey(scroll: { readonly x: number; readonly y: number }): string {
+  const bx = Math.round(scroll.x / 200) * 200;
+  const by = Math.round(scroll.y / 200) * 200;
+  return `${bx},${by}`;
+}
 
 export interface DesignModeState {
   readonly active: boolean;
@@ -257,10 +283,20 @@ export function compositeDesignModeScreenshot(params: {
       }
     | null
     | undefined;
+  readonly scrollOffset?: { readonly x: number; readonly y: number } | undefined;
   readonly layers: ReadonlyArray<DesignModeLayer>;
 }): PreviewAnnotationScreenshot | null {
-  const { sourceCanvas, overlayWidth, overlayHeight, overlayRect, canvasImageRect, layers } =
-    params;
+  const {
+    sourceCanvas,
+    overlayWidth,
+    overlayHeight,
+    overlayRect,
+    canvasImageRect,
+    scrollOffset,
+    layers,
+  } = params;
+  const scrollX = scrollOffset?.x ?? 0;
+  const scrollY = scrollOffset?.y ?? 0;
   if (!sourceCanvas || sourceCanvas.width === 0 || sourceCanvas.height === 0) {
     return null;
   }
@@ -283,8 +319,8 @@ export function compositeDesignModeScreenshot(params: {
 
     ctx.drawImage(sourceCanvas, 0, 0);
 
-    const offsetX = hasMappedRects ? canvasImageRect.left - overlayRect.left : 0;
-    const offsetY = hasMappedRects ? canvasImageRect.top - overlayRect.top : 0;
+    const offsetX = (hasMappedRects ? canvasImageRect.left - overlayRect.left : 0) + scrollX;
+    const offsetY = (hasMappedRects ? canvasImageRect.top - overlayRect.top : 0) + scrollY;
     const scaleX = out.width / refWidth;
     const scaleY = out.height / refHeight;
     const scale = (scaleX + scaleY) / 2;
@@ -407,10 +443,11 @@ export function buildDesignModeAnnotationPayload(params: {
   readonly id: string;
   readonly pageUrl: string;
   readonly pageTitle: string | null;
+  readonly scrollOffset?: { readonly x: number; readonly y: number } | undefined;
   readonly layers: ReadonlyArray<DesignModeLayer>;
   readonly screenshot: PreviewAnnotationScreenshot | null;
 }): PreviewAnnotationPayload {
-  const { id, pageUrl, pageTitle, layers, screenshot } = params;
+  const { id, pageUrl, pageTitle, scrollOffset, layers, screenshot } = params;
   const now = new Date().toISOString();
 
   const elements: PreviewAnnotationElementTarget[] = [];
@@ -475,7 +512,20 @@ export function buildDesignModeAnnotationPayload(params: {
     countParts.push(`${guideLines.length} ${guideLines.length === 1 ? "guide" : "guides"}`);
   }
   if (countParts.length > 0) {
-    summaryParts.push(`Design · ${countParts.join(", ")}`);
+    const contextTags: string[] = [];
+    try {
+      const pathname = new URL(pageUrl).pathname;
+      if (pathname && pathname !== "/") {
+        contextTags.push(pathname.length > 24 ? `${pathname.slice(0, 24)}…` : pathname);
+      }
+    } catch {
+      // Ignore non-URL strings.
+    }
+    if (scrollOffset && (scrollOffset.y > 0 || scrollOffset.x > 0)) {
+      contextTags.push(`y=${scrollOffset.y}px`);
+    }
+    const prefix = contextTags.length > 0 ? `Design (${contextTags.join(", ")})` : "Design";
+    summaryParts.push(`${prefix} · ${countParts.join(", ")}`);
   }
   if (regionLines.length > 0) summaryParts.push(regionLines.join("\n"));
   if (guideLines.length > 0) summaryParts.push(guideLines.join("\n"));

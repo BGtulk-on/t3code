@@ -127,6 +127,7 @@ import {
   buildDesignModeAnnotationPayload,
   commitDesignModeLayers,
   compositeDesignModeScreenshot,
+  designModeViewKey,
   redoDesignModeState,
   reorderDesignModeLayers,
   undoDesignModeState,
@@ -280,26 +281,48 @@ export function PreviewView({
   const runtimeTabId = tabId
     ? previewRuntimeTabId(threadRef, previewState.serverEpoch, tabId)
     : null;
-  const designSessionKey = designModeSessionKey(threadKey, tabId);
+  const snapshot = tabId ? (previewState.sessions[tabId] ?? null) : null;
+  const nativeServerTab = useRendersServerTabNatively(threadRef.environmentId, snapshot);
+  const isServerTab = snapshot?.runtime === "server" && !nativeServerTab;
+  const desktopOverlay =
+    tabId && !isServerTab ? (previewState.desktopByTabId[tabId] ?? null) : null;
+  const navStatus = previewNavStatus(snapshot, desktopOverlay);
+  const url = navStatus._tag === "Idle" ? "" : navStatus.url;
+  const designTabKey = `${threadKey}:${tabId ?? "default"}`;
+  const designSessionKey = designModeSessionKey(threadKey, tabId, url);
   const designSession = useDesignModeStore((store) =>
-    getDesignModeSession(store, designSessionKey),
+    getDesignModeSession(store, designSessionKey, designTabKey),
   );
   const setDesignSession = useDesignModeStore((store) => store.setSession);
+  const setDesignTabActive = useDesignModeStore((store) => store.setTabActive);
+  const reconcileDesignAttachments = useDesignModeStore(
+    (store) => store.reconcileThreadAttachments,
+  );
   const designMode = designSession.state;
-  const activeDesignAnnotationId = designSession.annotationId;
   const designModeRef = useRef(designMode);
   const setDesignMode = (updater: (current: DesignModeState) => DesignModeState) => {
     setDesignSession(designSessionKey, (session) => {
-      const nextState = updater(session.state);
+      const currentState =
+        session.state.active === designMode.active
+          ? session.state
+          : { ...session.state, active: designMode.active };
+      const nextState = updater(currentState);
       designModeRef.current = nextState;
+      if (nextState.active !== currentState.active) {
+        setDesignTabActive(designTabKey, nextState.active);
+      }
       return nextState === session.state ? session : { ...session, state: nextState };
     });
   };
-  const setActiveDesignAnnotationId = (annotationId: string | null) => {
-    setDesignSession(designSessionKey, (session) =>
-      session.annotationId === annotationId ? session : { ...session, annotationId },
-    );
-  };
+  const [pageScrollState, setPageScrollState] = useState<{
+    readonly sessionKey: string;
+    readonly x: number;
+    readonly y: number;
+  }>({ sessionKey: "", x: 0, y: 0 });
+  const pageScroll =
+    pageScrollState.sessionKey === designSessionKey
+      ? { x: pageScrollState.x, y: pageScrollState.y }
+      : { x: 0, y: 0 };
   const [hoveredDesignState, setHoveredDesignState] = useState<{
     readonly tabId: string | null;
     readonly hit: DesignModeHoveredElement;
@@ -312,7 +335,6 @@ export function PreviewView({
   const lastInspectTabIdRef = useRef<string | null>(null);
   const lastInspectClientPointRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const designSyncGenRef = useRef<Map<string, number>>(new Map());
-  const designAnnotationIdRef = useRef<string | null>(activeDesignAnnotationId);
   const designOverlaySizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const cancelDesignDraftRef = useRef<(() => boolean) | null>(null);
   if (find !== null && find.tabId !== runtimeTabId) setFind(null);
@@ -322,9 +344,6 @@ export function PreviewView({
         ? runtimeTabId
         : findActiveBrowserRecordingRuntimeTabId(threadRef, tabId)
       : null;
-  const snapshot = tabId ? (previewState.sessions[tabId] ?? null) : null;
-  const nativeServerTab = useRendersServerTabNatively(threadRef.environmentId, snapshot);
-  const isServerTab = snapshot?.runtime === "server" && !nativeServerTab;
   const serverOwnsRendering = snapshot?.runtime === "server";
   const serverSurfaceRef = useRef<ServerBrowserHandle | null>(null);
   const serverSurfaceBoxRef = useRef<HTMLDivElement | null>(null);
@@ -344,12 +363,7 @@ export function PreviewView({
   const [serverControlledTabId, setServerControlledTabId] = useState<string | null>(null);
   const serverInputDisabled = isServerTab && serverControlledTabId !== runtimeTabId;
   const [serverStreamSettledTabId, setServerStreamSettledTabId] = useState<string | null>(null);
-  // A desktop page that mounted before its tab went headless leaves its stale state here.
-  const desktopOverlay =
-    tabId && !isServerTab ? (previewState.desktopByTabId[tabId] ?? null) : null;
   const layoutZoomFactor = useBrowserLayoutZoomFactor(desktopOverlay?.zoomFactor ?? 1);
-  const navStatus = previewNavStatus(snapshot, desktopOverlay);
-  const url = navStatus._tag === "Idle" ? "" : navStatus.url;
   const loading = desktopOverlay?.loading ?? navStatus._tag === "Loading";
   const canGoBack = desktopOverlay?.canGoBack ?? snapshot?.canGoBack ?? false;
   const canGoForward = desktopOverlay?.canGoForward ?? snapshot?.canGoForward ?? false;
@@ -1149,56 +1163,33 @@ export function PreviewView({
     }
   };
 
-  const hasAttachedDesignAnnotation = useComposerDraftStore((store) =>
-    activeDesignAnnotationId === null
-      ? false
-      : (store
-          .getComposerDraft(threadRef)
-          ?.previewAnnotations.some((entry) => entry.id === activeDesignAnnotationId) ?? false),
+  const attachedPreviewAnnotationIdsKey = useComposerDraftStore(
+    (store) =>
+      store
+        .getComposerDraft(threadRef)
+        ?.previewAnnotations.map((entry) => entry.id)
+        .join(",") ?? "",
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps refs aligned when reopening the preview panel or switching threads/tabs
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps ref aligned when reopening the preview panel or switching threads/tabs/pages
   useEffect(() => {
     designModeRef.current = designMode;
-    designAnnotationIdRef.current = activeDesignAnnotationId;
-  }, [activeDesignAnnotationId, designMode]);
+  }, [designMode]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-clears Design Mode layers when the main chat sends or removes the attached Design Mode annotation
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-clears Design Mode layers across all scroll views and pages when the main chat sends or removes attached chips
   useEffect(() => {
-    if (hasAttachedDesignAnnotation) {
-      if (!designSession.wasAttached) {
-        setDesignSession(designSessionKey, (session) =>
-          session.wasAttached ? session : { ...session, wasAttached: true },
-        );
-      }
-      return;
-    }
-    if (!designSession.wasAttached) return;
-    const nextGen = (designSyncGenRef.current.get(designSessionKey) ?? 0) + 1;
-    designSyncGenRef.current.set(designSessionKey, nextGen);
-    const prevId = designSession.annotationId;
-    designAnnotationIdRef.current = null;
-    setDesignSession(designSessionKey, (session) => {
-      const nextState =
-        session.state.layers.length === 0 &&
-        session.state.past.length === 0 &&
-        session.state.future.length === 0
-          ? session.state
-          : { ...session.state, layers: [], past: [], future: [], hoveredItemId: null };
-      designModeRef.current = nextState;
-      return { annotationId: null, wasAttached: false, state: nextState };
+    const attachedIds = new Set(
+      attachedPreviewAnnotationIdsKey.length > 0 ? attachedPreviewAnnotationIdsKey.split(",") : [],
+    );
+    reconcileDesignAttachments(threadKey, attachedIds, (removedId) => {
+      releaseAttachmentUpload(removedId);
+      removeImage(threadRef, removedId);
     });
-    if (prevId) {
-      releaseAttachmentUpload(prevId);
-      removeImage(threadRef, prevId);
-    }
   }, [
-    designSession.annotationId,
-    designSession.wasAttached,
-    designSessionKey,
-    hasAttachedDesignAnnotation,
+    attachedPreviewAnnotationIdsKey,
+    reconcileDesignAttachments,
     removeImage,
-    setDesignSession,
+    threadKey,
     threadRef,
   ]);
 
@@ -1215,30 +1206,58 @@ export function PreviewView({
   const syncDesignLayersToComposer = (nextLayers: ReadonlyArray<DesignModeLayer>) => {
     const sessionKey = designSessionKey;
     const targetThreadRef = threadRef;
-    const gen = (designSyncGenRef.current.get(sessionKey) ?? 0) + 1;
-    designSyncGenRef.current.set(sessionKey, gen);
+    const currentViewKey = designModeViewKey(pageScroll);
+    const existingAnnotations =
+      useDesignModeStore.getState().bySessionKey[sessionKey]?.annotationsByViewKey ?? {};
 
-    const prevId = designAnnotationIdRef.current;
-    if (nextLayers.length === 0) {
-      designAnnotationIdRef.current = null;
-      setDesignSession(sessionKey, (session) =>
-        session.annotationId === null && !session.wasAttached
-          ? session
-          : { ...session, annotationId: null, wasAttached: false },
-      );
-      if (prevId) {
-        releaseAttachmentUpload(prevId);
-        removePreviewAnnotation(targetThreadRef, prevId);
-        removeImage(targetThreadRef, prevId);
+    const layersByViewKey = new Map<string, DesignModeLayer[]>();
+    for (const layer of nextLayers) {
+      const vk = layer.viewKey ?? "0,0";
+      const list = layersByViewKey.get(vk);
+      if (list) list.push(layer);
+      else layersByViewKey.set(vk, [layer]);
+    }
+
+    // Remove composer chips for any scroll view that now has zero layers.
+    const removedViewKeys: string[] = [];
+    for (const [vk, entry] of Object.entries(existingAnnotations)) {
+      if ((layersByViewKey.get(vk)?.length ?? 0) === 0) {
+        removedViewKeys.push(vk);
+        const genKey = `${sessionKey}#${vk}`;
+        designSyncGenRef.current.set(genKey, (designSyncGenRef.current.get(genKey) ?? 0) + 1);
+        releaseAttachmentUpload(entry.id);
+        removePreviewAnnotation(targetThreadRef, entry.id);
+        removeImage(targetThreadRef, entry.id);
       }
+    }
+    if (removedViewKeys.length > 0) {
+      setDesignSession(sessionKey, (session) => {
+        const nextMap = { ...session.annotationsByViewKey };
+        for (const vk of removedViewKeys) delete nextMap[vk];
+        return { ...session, annotationsByViewKey: nextMap };
+      });
+    }
+
+    // Only re-composite and upsert the currently visible scroll view so earlier off-screen screenshots stay intact.
+    const activeViewLayers = layersByViewKey.get(currentViewKey);
+    if (!activeViewLayers || activeViewLayers.length === 0) {
       return;
     }
 
-    // Reuse one stable UUID per Design Mode session so the composer keeps a single chip.
-    const annotationId = prevId ?? randomUUID();
-    designAnnotationIdRef.current = annotationId;
-    if (activeDesignAnnotationId !== annotationId) {
-      setActiveDesignAnnotationId(annotationId);
+    const genKey = `${sessionKey}#${currentViewKey}`;
+    const gen = (designSyncGenRef.current.get(genKey) ?? 0) + 1;
+    designSyncGenRef.current.set(genKey, gen);
+
+    const existingEntry = existingAnnotations[currentViewKey];
+    const annotationId = existingEntry?.id ?? randomUUID();
+    if (!existingEntry) {
+      setDesignSession(sessionKey, (session) => ({
+        ...session,
+        annotationsByViewKey: {
+          ...session.annotationsByViewKey,
+          [currentViewKey]: { id: annotationId, wasAttached: false },
+        },
+      }));
     }
 
     const overlaySize = designOverlaySizeRef.current;
@@ -1249,7 +1268,8 @@ export function PreviewView({
           overlayHeight: overlaySize.height,
           overlayRect: serverSurfaceBoxRef.current?.getBoundingClientRect() ?? null,
           canvasImageRect: serverSurfaceRef.current?.canvasImageRect() ?? null,
-          layers: nextLayers,
+          scrollOffset: pageScroll,
+          layers: activeViewLayers,
         })
       : null;
 
@@ -1258,18 +1278,19 @@ export function PreviewView({
       pageUrl: url,
       pageTitle:
         navStatus._tag === "Success" || navStatus._tag === "Loading" ? navStatus.title : null,
-      layers: nextLayers,
+      scrollOffset: pageScroll,
+      layers: activeViewLayers,
       screenshot,
     });
 
     void settlePromise(async () => {
       const capture = capturePreviewAnnotationScreenshot(annotation);
-      if (designSyncGenRef.current.get(sessionKey) !== gen) return;
+      if (designSyncGenRef.current.get(genKey) !== gen) return;
       const finalAnnotation =
         capture.status === "failed" ? { ...annotation, screenshot: null } : annotation;
       if (capture.status === "captured") {
         await readComposerImageBytes(capture.file);
-        if (designSyncGenRef.current.get(sessionKey) !== gen) return;
+        if (designSyncGenRef.current.get(genKey) !== gen) return;
       }
       // Clear any previous upload entry for this ID before replacing the screenshot bytes.
       releaseAttachmentUpload(annotationId);
@@ -1302,18 +1323,23 @@ export function PreviewView({
   };
 
   const handleDesignAddElement = (pin: DesignModeElementPin) => {
+    const viewKey = designModeViewKey(pageScroll);
     applyDesignState((current) =>
-      commitDesignModeLayers(current, [...current.layers, { kind: "element", id: pin.id, pin }]),
+      commitDesignModeLayers(current, [
+        ...current.layers,
+        { kind: "element", id: pin.id, viewKey, pin },
+      ]),
     );
   };
 
   const handleDesignAddRegion = (
     region: Extract<DesignModeLayer, { kind: "region" }>["region"],
   ) => {
+    const viewKey = designModeViewKey(pageScroll);
     applyDesignState((current) =>
       commitDesignModeLayers(current, [
         ...current.layers,
-        { kind: "region", id: region.id, region },
+        { kind: "region", id: region.id, viewKey, region },
       ]),
     );
   };
@@ -1321,17 +1347,22 @@ export function PreviewView({
   const handleDesignAddStroke = (
     stroke: Extract<DesignModeLayer, { kind: "stroke" }>["stroke"],
   ) => {
+    const viewKey = designModeViewKey(pageScroll);
     applyDesignState((current) =>
       commitDesignModeLayers(current, [
         ...current.layers,
-        { kind: "stroke", id: stroke.id, stroke },
+        { kind: "stroke", id: stroke.id, viewKey, stroke },
       ]),
     );
   };
 
   const handleDesignAddGuide = (guide: DesignModeGuide) => {
+    const viewKey = designModeViewKey(pageScroll);
     applyDesignState((current) =>
-      commitDesignModeLayers(current, [...current.layers, { kind: "guide", id: guide.id, guide }]),
+      commitDesignModeLayers(current, [
+        ...current.layers,
+        { kind: "guide", id: guide.id, viewKey, guide },
+      ]),
     );
   };
 
@@ -1481,6 +1512,7 @@ export function PreviewView({
         pageTitle={
           navStatus._tag === "Success" || navStatus._tag === "Loading" ? navStatus.title : null
         }
+        scrollOffset={pageScroll}
         hoveredElement={hoveredDesignElement}
         cancelDraftRef={cancelDesignDraftRef}
         onInspectClientPoint={isServerTab ? handleInspectClientPoint : undefined}
@@ -1712,6 +1744,13 @@ export function PreviewView({
                 onNoFrames={() => setServerStreamSettledTabId(runtimeTabId)}
                 onControl={(control) =>
                   setServerControlledTabId(control?.controller === "you" ? runtimeTabId : null)
+                }
+                onScroll={(scroll) =>
+                  setPageScrollState({
+                    sessionKey: designSessionKey,
+                    x: scroll.x,
+                    y: scroll.y,
+                  })
                 }
                 onInspectElement={handleServerInspectElement}
                 onPopup={(popupTabId) => showPreviewPopup(threadRef, popupTabId, "panel")}

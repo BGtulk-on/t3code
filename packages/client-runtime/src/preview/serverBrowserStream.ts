@@ -200,6 +200,11 @@ export interface PreviewStreamProbe {
   readonly editable: boolean;
 }
 
+export interface PreviewStreamScroll {
+  readonly scrollX: number;
+  readonly scrollY: number;
+}
+
 export interface PreviewStreamInspectedElement {
   readonly tagName: string;
   readonly componentName: string | null;
@@ -272,6 +277,7 @@ export interface PreviewStreamEvents {
   readonly onFrame: (jpeg: ArrayBuffer) => void;
   readonly onViewport: (viewport: PreviewStreamViewport) => void;
   readonly onProbe?: (probe: PreviewStreamProbe) => void;
+  readonly onScroll?: (scroll: PreviewStreamScroll) => void;
   readonly onInspectElement?: (result: PreviewStreamInspectResult) => void;
   readonly onPointer?: (pointer: PreviewStreamPointer) => void;
   readonly onControl?: (control: PreviewStreamControl) => void;
@@ -407,6 +413,8 @@ export function createPreviewStreamClient(
         element,
         snapX,
         snapY,
+        scrollX,
+        scrollY,
         message: reason,
       } = message as Record<string, unknown>;
       if (type === "frameCapSupported") {
@@ -479,6 +487,8 @@ export function createPreviewStreamClient(
         typeof editable === "boolean"
       ) {
         events.onProbe?.({ x, y, editable });
+      } else if (type === "scroll" && typeof scrollX === "number" && typeof scrollY === "number") {
+        events.onScroll?.({ scrollX, scrollY });
       } else if (type === "inspectElement" && typeof requestId === "number") {
         const inspected =
           element && typeof element === "object" && "tagName" in element && "rect" in element
