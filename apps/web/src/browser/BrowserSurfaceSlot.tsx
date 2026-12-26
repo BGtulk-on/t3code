@@ -72,8 +72,9 @@ function MainWindowBrowserSurfaceSlot(props: BrowserSurfaceSlotProps) {
   const presentationRef = useRef({ visible, cornerRadius, zIndex });
   const updateRef = useRef<(() => void) | null>(null);
   const [lifted, setLifted] = useState<{ zIndex: number; container: Element } | null>(null);
-  const liftedRect = useBrowserSurfaceStore((state) =>
-    lifted === null ? null : (state.byTabId[tabId]?.rect ?? null),
+  const hasChildren = children !== undefined && children !== null && children !== false;
+  const surfaceRect = useBrowserSurfaceStore((state) =>
+    hasChildren ? (state.byTabId[tabId]?.rect ?? null) : null,
   );
 
   // The lease lives as long as this element for one tab, so the ref callback owns it.
@@ -165,29 +166,27 @@ function MainWindowBrowserSurfaceSlot(props: BrowserSurfaceSlotProps) {
         // accessibility tree; the webview cannot move into the sheet without losing its guest.
         aria-owns={lifted !== null && visible ? browserSurfaceElementId(tabId) : undefined}
       />
-      {lifted === null
-        ? children
-        : liftedRect && visible
-          ? createPortal(
-              // In the sheet's portal and marked as a nested portal, so the dialog keeps treating
-              // it as its own content for focus, outside presses and aria-hidden.
-              <div
-                className="pointer-events-none fixed overflow-hidden"
-                style={{
-                  left: liftedRect.x,
-                  top: liftedRect.y,
-                  width: liftedRect.width,
-                  height: liftedRect.height,
-                  zIndex: Math.max(zIndex, lifted.zIndex) + 1,
-                }}
-                data-browser-surface-overlay={tabId}
-                data-base-ui-portal=""
-              >
-                {children}
-              </div>,
-              lifted.container,
-            )
-          : null}
+      {hasChildren && surfaceRect && visible
+        ? createPortal(
+            // Always portal above ElectronBrowserHost's fixed webview layer so ancestor
+            // stacking contexts inside the layout cannot trap overlays behind the webview.
+            <div
+              className="pointer-events-none fixed overflow-hidden"
+              style={{
+                left: surfaceRect.x,
+                top: surfaceRect.y,
+                width: surfaceRect.width,
+                height: surfaceRect.height,
+                zIndex: Math.max(zIndex, lifted?.zIndex ?? 0) + 1,
+              }}
+              data-browser-surface-overlay={tabId}
+              {...(lifted !== null ? { "data-base-ui-portal": "" } : {})}
+            >
+              {children}
+            </div>,
+            lifted !== null ? lifted.container : document.body,
+          )
+        : null}
     </>
   );
 }

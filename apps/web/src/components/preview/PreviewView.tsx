@@ -1433,7 +1433,9 @@ export function PreviewView({
       !activeEl ||
       activeEl === ownerDoc.body ||
       activeEl === ownerDoc.documentElement ||
-      (isElementOfAnyWindow(activeEl) && activeEl.closest("[data-preview-view]") !== null);
+      (isElementOfAnyWindow(activeEl) &&
+        (activeEl.closest("[data-preview-view]") !== null ||
+          activeEl.closest("[data-browser-surface-overlay]") !== null));
     if (!focusInPreview) return;
 
     const key = event.key.toLowerCase();
