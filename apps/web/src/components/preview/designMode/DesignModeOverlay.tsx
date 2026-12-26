@@ -501,11 +501,16 @@ export function DesignModeOverlay({
     <div
       ref={containerRef}
       tabIndex={-1}
-      className={cn("absolute inset-0 z-20 select-none overflow-hidden outline-none", cursorClass)}
+      className={cn(
+        "absolute inset-0 z-40 select-none overflow-hidden outline-none",
+        (interactive || draft !== null) && "touch-none",
+        cursorClass,
+      )}
       data-design-mode-overlay
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={() => setDraft(null)}
       onPointerLeave={() => {
         setCursor(null);
         setShiftHeld(false);
