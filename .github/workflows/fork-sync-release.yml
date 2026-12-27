@@ -2,8 +2,7 @@ name: Fork Sync & Auto-Update Release
 
 on:
   schedule:
-    # Sync with pingdotgg/t3code daily at 06:00 UTC and publish a new AppImage if upstream changed.
-    - cron: "0 6 * * *"
+    - cron: "17 * * * *"
   push:
     branches: [main]
     paths-ignore:
@@ -12,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       skip_sync:
-        description: "Skip merging upstream/main before building"
+        description: "Build fork main without merging the latest T3 Code Nightly"
         type: boolean
         default: false
 
@@ -20,24 +19,53 @@ permissions:
   contents: write
 
 concurrency:
-  group: fork-sync-release-${{ github.ref }}
+  group: fork-sync-release
   cancel-in-progress: false
 
 jobs:
   sync:
-    name: Sync upstream main
+    name: Sync T3 Code Nightly
     runs-on: ubuntu-latest
     # Only run on the fork, never accidentally on upstream.
     if: github.repository == 'BGtulk-on/t3code'
     outputs:
-      should_release: ${{ steps.sync.outputs.should_release }}
+      nightly: ${{ steps.nightly.outputs.tag }}
       commit_sha: ${{ steps.sync.outputs.commit_sha }}
     steps:
-      - name: Checkout fork main
+      - name: Find the latest published Nightly
+        id: nightly
+        if: inputs.skip_sync != true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A retried release can publish an older version last.
+          tag="$(gh release list --repo pingdotgg/t3code --exclude-drafts --limit 100 \
+            --json tagName,isPrerelease,publishedAt --jq '.[] | select(.isPrerelease and .publishedAt) | .tagName' |
+            grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+' |
+            sort -V | tail -n 1)"
+          echo "Selected $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # A build can fail after main advances. Only a published release counts as delivered.
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            released="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+            missing="$(gh api "repos/$GITHUB_REPOSITORY/compare/pingdotgg:$tag...$released?per_page=1" --jq .behind_by)"
+            if [[ "$missing" == 0 ]]; then
+              echo "$released already includes $tag."
+              echo "included=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Prepare fork main
+        id: sync
+        if: steps.nightly.outputs.included != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_TERMINAL_PROMPT: "0"
+          NIGHTLY: ${{ steps.nightly.outputs.tag }}
         run: |
           set -euo pipefail
           git init .
@@ -46,45 +74,29 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git remote add upstream "https://github.com/pingdotgg/t3code.git"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
-          git fetch origin main
+          git fetch --no-tags --filter=blob:none origin main
           git checkout -B main origin/main
-
-      - name: Merge upstream/main
-        id: sync
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.skip_sync }}" == "true" ]]; then
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-            echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git fetch upstream main
-          ahead="$(git rev-list --count HEAD..upstream/main)"
-          if [[ "$ahead" -gt 0 ]]; then
-            echo "Found $ahead new commit(s) on upstream/main; merging..."
-            git merge --no-commit --no-ff upstream/main
-            # GITHUB_TOKEN cannot push changes under .github/workflows/; keep fork workflows intact.
-            git reset HEAD -- .github/workflows
-            git checkout HEAD -- .github/workflows
-            git clean -fd .github/workflows
-            git commit --no-edit
-            git push origin main
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event_name }}" == "schedule" ]]; then
-            echo "Already up to date with upstream/main; skipping scheduled build."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Already up to date with upstream/main; building fork push/dispatch."
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          if [[ -n "$NIGHTLY" ]]; then
+            git fetch --no-tags upstream "refs/tags/$NIGHTLY"
+            if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
+              # GITHUB_TOKEN cannot push workflow changes. Keep ours even when the merge conflicts there.
+              git merge --no-commit --no-ff FETCH_HEAD || git rev-parse --verify MERGE_HEAD
+              git restore --source=HEAD --staged --worktree -- .github/workflows
+              if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+                echo "::error::Resolve the merge of $NIGHTLY into fork main before releasing."
+                git diff --name-only --diff-filter=U
+                exit 1
+              fi
+              git commit -m "chore(sync): merge T3 Code $NIGHTLY"
+              git push origin main
+            fi
           fi
           echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build-linux-release:
     name: Build & Publish Linux AppImage
     needs: sync
-    if: needs.sync.outputs.should_release == 'true'
+    if: needs.sync.outputs.commit_sha != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -177,16 +189,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
+          CHECKOUT_REF: ${{ needs.sync.outputs.commit_sha }}
+          NIGHTLY: ${{ needs.sync.outputs.nightly }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(release/*.AppImage release/*.AppImage.blockmap release/latest-linux.yml)
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "No AppImage release artifacts found in release/" >&2
+          images=(release/*.AppImage)
+          if [[ ${#images[@]} -eq 0 || ! -s release/latest-linux.yml ]]; then
+            echo "Missing AppImage or updater manifest in release/" >&2
             ls -la release/ || true
             exit 1
           fi
-          gh release create "v${VERSION}" "${files[@]}" \
-            --latest \
-            --title "T3 Code Fork v${VERSION}" \
+          gh release create "v${VERSION}" "${images[@]}" release/*.AppImage.blockmap release/latest-linux.yml \
+            --target "$CHECKOUT_REF" --latest \
+            --title "T3 Code Fork v${VERSION}${NIGHTLY:+ ($NIGHTLY)}" \
             --generate-notes
