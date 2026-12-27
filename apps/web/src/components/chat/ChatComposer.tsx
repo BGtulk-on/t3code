@@ -514,6 +514,7 @@ export interface ChatComposerHandle {
   };
   validateProviderInput: (providerInput: string) => boolean;
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
+  getEditorRect?: () => DOMRect | null;
 }
 
 export interface ChatComposerProps {
@@ -4630,6 +4631,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () => ({
       focusAtEnd: () => {
         composerEditorRef.current?.focusAtEnd();
+      },
+      getEditorRect: () => {
+        const form = composerFormRef.current;
+        if (!form) return null;
+        const editor = form.querySelector<HTMLElement>('[data-testid="composer-editor"]');
+        return (editor ?? form).getBoundingClientRect();
       },
       focusAt: (cursor: number) => {
         composerEditorRef.current?.focusAt(cursor);

@@ -30,7 +30,8 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
-import { memo, use, useState, type ReactNode } from "react";
+import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { animateSentMessageFromOrigin, consumeSentMessageOrigin } from "./sentMessageFloat";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -1127,6 +1128,15 @@ function UserTimelineRow({
   // Touch shows actions all the time, and narrow lanes have no room beside the
   // bubble, so both keep the actions on their own line.
   const floatActions = row.groupedWithNext === true && !coarsePointer;
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- imperative WAAPI flight animation from the composer DOM rect to this mounted bubble
+  useLayoutEffect(() => {
+    const bubbleEl = bubbleRef.current;
+    if (!bubbleEl) return;
+    const origin = consumeSentMessageOrigin(row.message.id);
+    if (!origin) return;
+    return animateSentMessageFromOrigin(bubbleEl, origin);
+  }, [row.message.id]);
   const messageActions = (
     <div
       className={cn(
@@ -1228,6 +1238,7 @@ function UserTimelineRow({
         </div>
       ) : null}
       <div
+        ref={bubbleRef}
         className={cn(
           "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
           (mediaAboveText || filesAboveText || row.groupedWithPrevious) && "rounded-tr-md",
