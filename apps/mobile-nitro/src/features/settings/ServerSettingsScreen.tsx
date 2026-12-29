@@ -742,6 +742,15 @@ export function ServerSettingsScreen() {
             {!projectSelected && autoSettleRef !== null ? (
               <GroupedSection title={m(msg("Usage limits"))}>
                 {toggle(
+                  "autoSwitchLimitedThreads",
+                  m(msg("Switch to fallback model")),
+                  m(
+                    msg(
+                      "Automatically switch open threads to your fallback model and continue when a provider runs out of usage.",
+                    ),
+                  ),
+                )}
+                {toggle(
                   "autoResumeLimitedThreads",
                   m(msg("Resume after usage limits")),
                   m(

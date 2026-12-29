@@ -9580,6 +9580,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
             usageLimitResetAt: sqlShell.usageLimitResetAt,
+            projectId: sqlShell.projectId,
             latestRunId: sqlShell.latestRunId,
             latestRunModel: original.modelSelection.model,
             latestRunCompletedAt: sqlShell.latestRunCompletedAt,

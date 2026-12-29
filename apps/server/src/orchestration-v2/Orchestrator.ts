@@ -315,8 +315,9 @@ import {
 import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { limitFallbackCommand, limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -1166,7 +1167,8 @@ function mayStartSubagentFollowup(
   return (
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
-    command.usageLimitContinuationOfRunId !== undefined
+    command.usageLimitContinuationOfRunId !== undefined ||
+    command.usageLimitFallbackOfRunId !== undefined
   );
 }
 
@@ -2011,7 +2013,10 @@ function dispatchProviderThread(
     OrchestrationV2ConversationMessage,
     "notification" | "delegatedCompletion" | "askingProviderThreadId"
   > &
-    Pick<OrchestrationV2Run, "manualContinuationOfRunId" | "usageLimitContinuationOfRunId">,
+    Pick<
+      OrchestrationV2Run,
+      "manualContinuationOfRunId" | "usageLimitContinuationOfRunId" | "usageLimitFallbackOfRunId"
+    >,
   freshContext: boolean,
 ): OrchestrationV2ProviderThread | undefined {
   if (freshContext || message.notification !== undefined) {
@@ -2024,7 +2029,8 @@ function dispatchProviderThread(
   const parentRunId =
     message.delegatedCompletion?.parentRunId ??
     message.manualContinuationOfRunId ??
-    message.usageLimitContinuationOfRunId;
+    message.usageLimitContinuationOfRunId ??
+    message.usageLimitFallbackOfRunId;
   const parentProviderThreadId =
     parentRunId === undefined
       ? undefined
@@ -9211,6 +9217,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
       command.usageLimitContinuationOfRunId,
+      command.usageLimitFallbackOfRunId,
       command.steerFollowUpOfRunId,
       command.delegatedCompletion?.parentRunId,
       ...(command.dispatchMode.type === "steer_active" ||
@@ -9394,6 +9401,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
+        });
+        return;
+      }
+    }
+
+    if (command.usageLimitFallbackOfRunId !== undefined) {
+      const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+      const now = yield* DateTime.now;
+      const stopped = run !== null && (yield* stopReachedRun(command, command.threadId, run.id));
+      if (
+        run?.id !== command.usageLimitFallbackOfRunId ||
+        run.usageLimitFallbackOfRunId !== undefined ||
+        threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
+        command.modelSelection === undefined ||
+        (command.modelSelection.instanceId === run.providerInstanceId &&
+          command.modelSelection.model === run.modelSelection.model) ||
+        stopped ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.thread.settledOverride === "settled" ||
+        projection.thread.providerInstanceId !== run.providerInstanceId ||
+        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        (projection.thread.snoozedUntil != null &&
+          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
+      ) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: projection.thread,
         });
         return;
       }
@@ -9828,6 +9868,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !(yield* cutRunIsCarriedOn(projection.runs, answeredRun).pipe(mapDispatchError(command)));
     const continuedRunId =
       command.usageLimitContinuationOfRunId ??
+      command.usageLimitFallbackOfRunId ??
       command.manualContinuationOfRunId ??
       (answersCutRun ? answeredRun.id : undefined);
     const continuedRun =
@@ -10496,6 +10537,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.usageLimitFallbackOfRunId === undefined
+          ? {}
+          : { usageLimitFallbackOfRunId: command.usageLimitFallbackOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...output,
@@ -10940,6 +10984,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.usageLimitFallbackOfRunId === undefined
+          ? {}
+          : { usageLimitFallbackOfRunId: command.usageLimitFallbackOfRunId }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -11830,6 +11877,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+      ...(command.usageLimitFallbackOfRunId === undefined
+        ? {}
+        : { usageLimitFallbackOfRunId: command.usageLimitFallbackOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
@@ -12635,6 +12685,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.notification === undefined &&
         command.createdBy !== "user" &&
         command.usageLimitContinuationOfRunId === undefined &&
+        command.usageLimitFallbackOfRunId === undefined &&
         command.senderThreadId === child.id)
     )
       return;
@@ -12642,6 +12693,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.notification === undefined &&
       command.createdBy !== "user" &&
       command.usageLimitContinuationOfRunId === undefined &&
+      command.usageLimitFallbackOfRunId === undefined &&
       (command.linkedSender !== undefined ||
         (command.senderThreadId !== undefined && command.senderThreadId !== parentThreadId));
     const run =
@@ -19995,16 +20047,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             // Arming and settlement share this lock, including commits at the snapshot's timestamp.
             const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
             const now = yield* DateTime.now;
+            const autoSwitch =
+              settings.autoSwitchLimitedThreads && settings.fallbackModelSelection !== null;
+            const providerRegistry = autoSwitch
+              ? yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry)
+              : Option.none();
+            const providers = Option.isSome(providerRegistry)
+              ? yield* providerRegistry.value.getProviders
+              : [];
             const recoveries = yield* projectionStore
               .getLimitRecoveryCandidates({
                 threadId: thread.id,
                 now,
                 autoResume: settings.autoResumeLimitedThreads,
                 snooze: settings.snoozeLimitedThreads,
+                autoSwitch,
                 includePendingResumes: true,
               })
               .pipe(mapDispatchError(command));
             const recovery = recoveries[0];
+            const fallback =
+              recovery && autoSwitch
+                ? limitFallbackCommand(recovery, settings, providers, DateTime.toEpochMillis(now))
+                : null;
             const arm =
               recovery &&
               limitRecoveryCommand(
@@ -20019,6 +20084,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
             if (
               armed ||
+              (fallback !== null &&
+                recovery?.latestRunId !== null &&
+                recovery?.latestRunId !== undefined &&
+                !(yield* stopReachedRun(command, thread.id, recovery.latestRunId))) ||
               (arm?.type === "thread.metadata.update" &&
                 arm.limitRecovery?.autoResume &&
                 !(yield* stopReachedRun(command, thread.id, arm.limitRecovery.runId)))

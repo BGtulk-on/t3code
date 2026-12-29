@@ -11,11 +11,12 @@ import {
   useResizeImageAttachments,
 } from "../../hooks/useResizeImageAttachments";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon, TriangleAlertIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   AgentFeedbackMode,
@@ -99,7 +100,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -555,6 +556,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.sidebarAutoSettleOnMerge !== DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge
       ? [gt`Auto-settle merged threads`]
       : []),
+    ...(settings.autoSwitchLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoSwitchLimitedThreads
+      ? [gt`Switch to fallback model`]
+      : []),
     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
       ? [gt`Resume after usage limits`]
       : []),
@@ -765,6 +769,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
+      autoSwitchLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoSwitchLimitedThreads,
       snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
@@ -2199,6 +2204,31 @@ export function ThreadsSettingsPanel() {
   );
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
+  const mixedAutoSwitch = useScopedSettingsMixed(["autoSwitchLimitedThreads"]);
+  const mixedFallback = useScopedSettingsMixed(["fallbackModelSelection"]);
+  const fallbackSelection = settings.fallbackModelSelection;
+  const fallbackProvider = fallbackSelection
+    ? serverProviders.find((candidate) => candidate.instanceId === fallbackSelection.instanceId)
+    : undefined;
+  const fallbackProviderName = fallbackSelection
+    ? fallbackProvider?.displayName?.trim() ||
+      (fallbackProvider ? PROVIDER_DISPLAY_NAMES[fallbackProvider.driver] : undefined) ||
+      fallbackSelection.instanceId
+    : "";
+  const fallbackModelName = fallbackSelection
+    ? (fallbackProvider?.models.find((candidate) => candidate.slug === fallbackSelection.model)
+        ?.name ?? fallbackSelection.model)
+    : "";
+  const jumpToFallbackModel = () => {
+    void navigate({
+      to: "/settings/threads",
+      hash: "fallback-model",
+      replace: true,
+      resetScroll: false,
+      hashScrollIntoView: false,
+      state: { settingsTargetHighlight: true },
+    });
+  };
 
   return (
     <SettingsPageContainer>
@@ -2270,6 +2300,48 @@ export function ThreadsSettingsPanel() {
       ) : null}
 
       <SettingsSection {...subsection("usage-limits")}>
+        <SettingsRow
+          serverScoped
+          {...setting("auto-switch-limited-threads")}
+          description={gt`Automatically switch open threads to your fallback model and continue when a provider runs out of usage.`}
+          settingKeys={["autoSwitchLimitedThreads"]}
+          status={
+            settings.autoSwitchLimitedThreads && !mixedAutoSwitch && !mixedFallback ? (
+              fallbackSelection === null ? (
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-warning">
+                  <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{gt`No fallback model set.`}</span>
+                  {!isProjectScope ? (
+                    <InlineButton onClick={jumpToFallbackModel}>
+                      {gt`Choose fallback model`}
+                    </InlineButton>
+                  ) : null}
+                </span>
+              ) : (
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {gt`Switches to ${{ provider: fallbackProviderName }} · ${{ model: fallbackModelName }}.`}
+                  </span>
+                  {!isProjectScope ? (
+                    <InlineButton onClick={jumpToFallbackModel}>
+                      {gt({ context: "verb, change a selected model" })`Change`}
+                    </InlineButton>
+                  ) : null}
+                </span>
+              )
+            ) : null
+          }
+          control={
+            <ScopedSwitch
+              settingKeys={["autoSwitchLimitedThreads"]}
+              checked={settings.autoSwitchLimitedThreads}
+              onCheckedChange={(checked) =>
+                updateSettings({ autoSwitchLimitedThreads: Boolean(checked) })
+              }
+              aria-label={gt`Switch to fallback model`}
+            />
+          }
+        />
         <SettingsRow
           serverScoped
           {...setting("auto-resume-limited-threads")}

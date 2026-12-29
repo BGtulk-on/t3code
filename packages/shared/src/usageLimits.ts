@@ -192,6 +192,39 @@ export function resolveNewThreadModelSelection(input: {
   };
 }
 
+export function resolveOpenThreadFallbackModelSelection(input: {
+  readonly currentSelection: Pick<ModelSelection, "instanceId" | "model">;
+  readonly fallbackSelection: ModelSelection | null;
+  readonly providers: readonly ServerProvider[];
+  readonly now: number;
+  readonly settings?: ServerSettings;
+  readonly projectId?: ProjectId | null;
+}): ModelSelection | null {
+  const candidate = input.fallbackSelection;
+  if (!candidate) return null;
+  if (
+    candidate.instanceId === input.currentSelection.instanceId &&
+    candidate.model === input.currentSelection.model
+  )
+    return null;
+  const fallback = input.providers.find((entry) => entry.instanceId === candidate.instanceId);
+  if (
+    !fallback?.enabled ||
+    !fallback.installed ||
+    fallback.auth.status === "unauthenticated" ||
+    !isProviderAvailable(fallback) ||
+    exhaustedUsageWindow(fallback, input.now, candidate.model) ||
+    (input.settings &&
+      !resolveProjectProviderInstanceEnabled(
+        input.settings,
+        input.projectId ?? null,
+        fallback.instanceId,
+      ))
+  )
+    return null;
+  return candidate;
+}
+
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */

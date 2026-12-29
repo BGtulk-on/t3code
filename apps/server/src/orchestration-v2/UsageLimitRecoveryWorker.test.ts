@@ -8,8 +8,13 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ProviderTurn,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
@@ -27,6 +32,7 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
@@ -44,7 +50,7 @@ import {
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
-import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { limitFallbackCommand, limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -445,5 +451,329 @@ describe("limitRecoveryCommand arming", () => {
           );
         }).pipe(Effect.provide(layerTest));
       }),
+  );
+});
+
+describe("limitFallbackCommand", () => {
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const codexId = ProviderInstanceId.make("codex");
+  const makeServerProvider = (
+    instanceId: ProviderInstanceId,
+    driver: ProviderDriverKind,
+    overrides?: Partial<ServerProvider>,
+  ): ServerProvider => ({
+    instanceId,
+    driver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-19T12:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    ...overrides,
+  });
+  const baseSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    autoSwitchLimitedThreads: true,
+    fallbackModelSelection: { instanceId: codexId, model: "gpt-test" },
+  };
+  const baseProviders = [
+    makeServerProvider(claudeId, ProviderDriverKind.make("claudeAgent")),
+    makeServerProvider(codexId, ProviderDriverKind.make("codex")),
+  ];
+  const makeCandidate = (
+    overrides?: Partial<
+      ProjectionStore.ProjectionLimitRecoveryCandidate & { readonly latestRunModel?: string | null }
+    >,
+  ) => ({
+    ...failedThread(60_000, -30 * 60_000),
+    latestRunModel: "claude-test",
+    ...overrides,
+  });
+
+  it("switches on a fresh usage-limit failure even when reset time is missing", () => {
+    const command = limitFallbackCommand(
+      makeCandidate({ usageLimitResetAt: null }),
+      baseSettings,
+      baseProviders,
+      nowMs,
+    );
+    assert.equal(command?.type, "message.dispatch");
+    if (command?.type === "message.dispatch") {
+      assert.deepEqual(command.modelSelection, baseSettings.fallbackModelSelection);
+      assert.equal(command.usageLimitFallbackOfRunId, RunId.make("run:limited"));
+    }
+  });
+
+  it.each([
+    [
+      "already on fallback model",
+      makeCandidate({ latestRunModel: "gpt-test", providerInstanceId: codexId }),
+      baseSettings,
+      baseProviders,
+    ],
+    [
+      "already a fallback run",
+      makeCandidate({ usageLimitFallbackOfRunId: RunId.make("run:prev") }),
+      baseSettings,
+      baseProviders,
+    ],
+    [
+      "stale failure (>15m)",
+      makeCandidate({ latestRunCompletedAt: DateTime.makeUnsafe(nowMs - 16 * 60_000) }),
+      baseSettings,
+      baseProviders,
+    ],
+    [
+      "reset already passed",
+      makeCandidate({ usageLimitResetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 1000)) }),
+      baseSettings,
+      baseProviders,
+    ],
+    [
+      "snoozed thread",
+      makeCandidate({ snoozedUntil: DateTime.makeUnsafe(nowMs + 60_000) }),
+      baseSettings,
+      baseProviders,
+    ],
+    [
+      "fallback exhausted",
+      makeCandidate(),
+      baseSettings,
+      [
+        baseProviders[0]!,
+        makeServerProvider(codexId, ProviderDriverKind.make("codex"), {
+          usageLimits: {
+            checkedAt: "2026-10-19T12:00:00.000Z",
+            windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 100 }],
+          },
+        }),
+      ],
+    ],
+  ] as const)("skips when %s", (_name, candidate, settings, providers) => {
+    assert.isNull(limitFallbackCommand(candidate, settings, providers, nowMs));
+  });
+
+  it.effect("switches a limited open thread to the fallback provider once without looping", () =>
+    Effect.gen(function* () {
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const claudeSelection = { instanceId: claudeId, model: "claude-test" };
+      const codexSelection = { instanceId: codexId, model: "gpt-test" };
+      const cwd = yield* checkpointWorkspace("usage-limit-auto-switch");
+      const claudeTurns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const codexTurns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const claudeAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId: claudeId,
+        driver: claudeDriver,
+        model: claudeSelection.model,
+        cwd,
+        capabilities: ClaudeProviderCapabilities,
+        turns: claudeTurns,
+      });
+      const codexAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId: codexId,
+        driver: codexDriver,
+        model: codexSelection.model,
+        cwd,
+        capabilities: ClaudeProviderCapabilities,
+        turns: codexTurns,
+      });
+      const sweeps = new Map<string, Effect.Effect<void>>();
+      const base = McpToolkitSupport.makeMcpTestBaseLayer({
+        prefix: "t3-usage-limit-auto-switch-",
+        name: "usage-limit-auto-switch",
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([claudeAdapter, codexAdapter]),
+        settings: {
+          autoSwitchLimitedThreads: true,
+          fallbackModelSelection: codexSelection,
+        },
+        environmentDescriptor: descriptorOf(
+          EnvironmentId.make("environment:usage-limit-auto-switch"),
+          "Usage Limit Auto Switch",
+        ),
+      });
+      const registryLayer = Layer.succeed(
+        ProviderRegistry.ProviderRegistry,
+        ProviderRegistry.ProviderRegistry.of({
+          getProviders: Effect.succeed(baseProviders),
+          preloadAdapter: () => Effect.void,
+          refresh: () => Effect.succeed(baseProviders),
+          refreshInstance: () => Effect.succeed(baseProviders),
+          reloadSecretsAndRefresh: () => Effect.succeed(baseProviders),
+          rebuildMissingAndRefresh: Effect.succeed(baseProviders),
+          applySecretAndRefresh: () => Effect.succeed(baseProviders),
+          prepareUpdate: () => Effect.void,
+          refreshAfterUpdate: () => Effect.succeed(baseProviders),
+          refreshWorkspaceSnapshot: () => Effect.succeed([]),
+          rescanWorkspace: () => Effect.void,
+          runtimeModeLimits: () => Effect.succeed([]),
+          invalidateModelCaches: () => Effect.void,
+          refreshModelCatalog: Effect.void,
+          refreshUsageLimits: () => Effect.void,
+          getProviderMaintenanceCapabilitiesForInstance: () => Effect.die("unused in test"),
+          setProviderMaintenanceActionState: () => Effect.succeed([]),
+          streamChanges: Stream.empty,
+        }),
+      );
+      const layerTest = Layer.mergeAll(
+        UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              registryLayer,
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    const context = yield* Effect.context<R>();
+                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                  }),
+              }),
+            ),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(base));
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("thread:usage-limit-auto-switch");
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          eventSink
+            .latestSequence()
+            .pipe(
+              Effect.flatMap((afterSequence) =>
+                orchestrator
+                  .streamDomainEventsFrom(afterSequence)
+                  .pipe(
+                    Stream.filter(predicate),
+                    Stream.take(1),
+                    Stream.runDrain,
+                    Effect.forkScoped,
+                  ),
+              ),
+            );
+        const failTurn = (
+          driver: ProviderDriverKind,
+          started: McpToolkitSupport.ScriptedStartedTurn,
+          turnRecord: OrchestrationV2ProviderTurn,
+        ) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const failedRun = yield* watch(
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.id === started.turn.runId &&
+                event.payload.status === "failed",
+            );
+            yield* Effect.forEach(
+              [
+                {
+                  type: "provider_turn.updated",
+                  driver,
+                  providerTurn: {
+                    ...turnRecord,
+                    status: "failed",
+                    completedAt: now,
+                  },
+                },
+                {
+                  type: "turn.terminal",
+                  driver,
+                  providerThreadId: turnRecord.providerThreadId,
+                  providerTurnId: turnRecord.id,
+                  runOrdinal: started.turn.runOrdinal,
+                  failureItemOrdinal: 1,
+                  status: "failed",
+                  failure: {
+                    class: "usage_limit",
+                    message: "Usage limit reached.",
+                    code: null,
+                    retryable: null,
+                    resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 30 })),
+                  },
+                  threadDisposition: "reusable",
+                },
+              ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+              (event) => Queue.offer(started.events, event),
+              { discard: true },
+            );
+            yield* Fiber.join(failedRun);
+            yield* worker.drain();
+          });
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-switch-thread"),
+          threadId,
+          projectId: ProjectId.make("project:usage-limit-auto-switch"),
+          title: "Switch test",
+          modelSelection: claudeSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const firstRunning = yield* watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-switch-thread"),
+          threadId,
+          messageId: MessageId.make("message:start-switch-thread"),
+          text: "Do the work",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(firstRunning);
+        const firstTurn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+        yield* failTurn(claudeDriver, claudeTurns[0]!, firstTurn);
+
+        const sweep = Effect.andThen(
+          Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
+          worker.drain(),
+        );
+        const codexRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.providerInstanceId === codexId &&
+            event.payload.status === "running",
+        );
+        yield* sweep;
+        yield* Fiber.join(codexRunning);
+
+        const afterSwitch = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterSwitch.thread.providerInstanceId, codexId);
+        assert.deepEqual(afterSwitch.thread.modelSelection, codexSelection);
+        assert.deepEqual(
+          afterSwitch.messages.flatMap((message) =>
+            message.role === "user" ? [message.text] : [],
+          ),
+          ["Do the work", "Continue where you left off."],
+        );
+
+        const codexTurn = afterSwitch.providerTurns.find(
+          (turn) => turn.runAttemptId === codexTurns[0]!.turn.attemptId,
+        )!;
+        yield* failTurn(codexDriver, codexTurns[0]!, codexTurn);
+        yield* sweep;
+
+        const afterSecondFailure = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(codexTurns, 1);
+        assert.lengthOf(
+          afterSecondFailure.messages.filter((message) => message.role === "user"),
+          2,
+        );
+      }).pipe(Effect.provide(layerTest));
+    }),
   );
 });

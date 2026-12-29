@@ -355,7 +355,7 @@ const SETTINGS_ROWS = [
     title: msg("Fallback model"),
     to: "/settings/threads",
     scope: "environment-defaults",
-    searchTerms: [msg("fallback agent provider out of usage new threads")],
+    searchTerms: [msg("fallback agent provider out of usage new open threads")],
     environmentOnly: true,
   },
   {
@@ -546,6 +546,15 @@ const SETTINGS_ROWS = [
     title: msg("Snooze until limits reset"),
     to: "/settings/threads",
     searchTerms: [msg("usage quota rate limit reset wake recover continue")],
+  },
+  {
+    id: "auto-switch-limited-threads",
+    title: msg("Switch to fallback model"),
+    to: "/settings/threads",
+    searchTerms: [
+      msg("Usage limits"),
+      msg("usage quota rate limit fallback auto switch model provider open thread"),
+    ],
   },
   {
     id: "auto-resume-limited-threads",

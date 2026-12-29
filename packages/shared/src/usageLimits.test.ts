@@ -21,6 +21,7 @@ import {
   paceRemainingPercent,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
+  resolveOpenThreadFallbackModelSelection,
   unshownFailedHubAccounts,
 } from "./usageLimits.ts";
 
@@ -223,6 +224,96 @@ describe("new thread model fallback", () => {
       ).toEqual(usesFallback ? fallback : defaultSelection);
     },
   );
+});
+
+describe("open thread model fallback", () => {
+  const current = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
+  const fallback = { instanceId: ProviderInstanceId.make("claude"), model: "claude-fable-5-1" };
+  const exhaustedLimits = {
+    checkedAt: "2026-09-03T11:00:00.000Z",
+    windows: [{ ...window, usedPercent: 100 }],
+  };
+  const available = provider({
+    instanceId: fallback.instanceId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+  });
+
+  it("returns the fallback when it is eligible and different from the current selection", () => {
+    expect(
+      resolveOpenThreadFallbackModelSelection({
+        currentSelection: current,
+        fallbackSelection: fallback,
+        providers: [provider({}), available],
+        now,
+      }),
+    ).toEqual(fallback);
+  });
+
+  it("rejects the current instance and model", () => {
+    expect(
+      resolveOpenThreadFallbackModelSelection({
+        currentSelection: current,
+        fallbackSelection: current,
+        providers: [provider({})],
+        now,
+      }),
+    ).toBeNull();
+  });
+
+  it("allows a different unexhausted model pool on the same provider instance", () => {
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const antigravity = provider({
+      instanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, id: "gemini-5h", usedPercent: 100 }],
+      },
+    });
+    const otherPool = { instanceId, model: "claude-opus-5-5" };
+    expect(
+      resolveOpenThreadFallbackModelSelection({
+        currentSelection: { instanceId, model: "gemini-4-carbon" },
+        fallbackSelection: otherPool,
+        providers: [antigravity],
+        now,
+      }),
+    ).toEqual(otherPool);
+  });
+
+  it.each([
+    ["null fallback", { fallbackSelection: null }],
+    [
+      "exhausted fallback",
+      { providers: [provider({}), { ...available, usageLimits: exhaustedLimits }] },
+    ],
+    ["disabled fallback", { providers: [provider({}), { ...available, enabled: false }] }],
+    [
+      "unauthenticated fallback",
+      { providers: [provider({}), { ...available, auth: { status: "unauthenticated" as const } }] },
+    ],
+    [
+      "project-disabled fallback",
+      {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [fallback.instanceId]: { driver: available.driver, enabled: false, config: {} },
+          },
+        },
+      },
+    ],
+  ] as const)("rejects %s", (_name, overrides) => {
+    expect(
+      resolveOpenThreadFallbackModelSelection({
+        currentSelection: current,
+        fallbackSelection: fallback,
+        providers: [provider({}), available],
+        now,
+        ...overrides,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("pace", () => {
