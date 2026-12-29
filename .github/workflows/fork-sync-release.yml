@@ -200,7 +200,14 @@ jobs:
             ls -la release/ || true
             exit 1
           fi
+          notes_args=(--generate-notes)
+          if [[ -n "$NIGHTLY" ]]; then
+            notes_file="$(mktemp)"
+            if gh release view "$NIGHTLY" --repo pingdotgg/t3code --json body --jq .body > "$notes_file" && [[ -s "$notes_file" ]]; then
+              notes_args=(--notes-file "$notes_file")
+            fi
+          fi
           gh release create "v${VERSION}" "${images[@]}" release/*.AppImage.blockmap release/latest-linux.yml \
             --target "$CHECKOUT_REF" --latest \
             --title "T3 Code Fork v${VERSION}${NIGHTLY:+ ($NIGHTLY)}" \
-            --generate-notes
+            "${notes_args[@]}"
