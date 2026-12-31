@@ -45,27 +45,29 @@ jobs:
             --json tagName,isPrerelease,publishedAt --jq '.[] | select(.isPrerelease and .publishedAt) | .tagName' |
             grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+' |
             sort -V | tail -n 1)"
+          if [[ -z "$tag" ]]; then
+            echo "::error::Could not find a published T3 Code Nightly release."
+            exit 1
+          fi
           echo "Selected $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
           # A build can fail after main advances. Only a published release counts as delivered.
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            released="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-            missing="$(gh api "repos/$GITHUB_REPOSITORY/compare/pingdotgg:$tag...$released?per_page=1" --jq .behind_by)"
-            if [[ "$missing" == 0 ]]; then
-              echo "$released already includes $tag."
-              echo "included=true" >> "$GITHUB_OUTPUT"
+            released="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if [[ -n "$released" ]]; then
+              echo "released=$released" >> "$GITHUB_OUTPUT"
             fi
           fi
 
       - name: Prepare fork main
         id: sync
-        if: steps.nightly.outputs.included != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GIT_TERMINAL_PROMPT: "0"
           NIGHTLY: ${{ steps.nightly.outputs.tag }}
+          RELEASED: ${{ steps.nightly.outputs.released }}
         run: |
           set -euo pipefail
           git init .
@@ -75,13 +77,27 @@ jobs:
           git remote add upstream "https://github.com/pingdotgg/t3code.git"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git fetch --no-tags --filter=blob:none origin main
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && -n "$RELEASED" ]]; then
+            git fetch --no-tags --filter=blob:none origin "refs/tags/$RELEASED:refs/tags/$RELEASED" || true
+          fi
           git checkout -B main origin/main
           if [[ -n "$NIGHTLY" ]]; then
-            git fetch --no-tags upstream "refs/tags/$NIGHTLY"
-            if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
-              # GITHUB_TOKEN cannot push workflow changes. Keep ours even when the merge conflicts there.
-              git merge --no-commit --no-ff FETCH_HEAD || git rev-parse --verify MERGE_HEAD
-              git restore --source=HEAD --staged --worktree -- .github/workflows
+            git fetch --no-tags --filter=blob:none upstream "refs/tags/$NIGHTLY:refs/tags/$NIGHTLY"
+            if [[ "$GITHUB_EVENT_NAME" == "schedule" && -n "$RELEASED" ]] && \
+              git rev-parse --verify -q "refs/tags/$RELEASED" >/dev/null && \
+              git merge-base --is-ancestor "refs/tags/$NIGHTLY" "refs/tags/$RELEASED"; then
+              echo "$RELEASED already includes $NIGHTLY."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor "refs/tags/$NIGHTLY" HEAD; then
+              # GITHUB_TOKEN cannot create, update, or delete workflow files. Keep ours verbatim.
+              git merge --no-commit --no-ff -X diff-algorithm=histogram "refs/tags/$NIGHTLY" || git rev-parse --verify MERGE_HEAD
+              git rm -rf --quiet --ignore-unmatch .github/workflows
+              git checkout HEAD -- .github/workflows
+              if [[ -n "$(git diff --name-only --diff-filter=U)" ]] && git cat-file -e HEAD:.github/scripts/fork-merge-i18n.mjs 2>/dev/null; then
+                git checkout HEAD -- .github/scripts/fork-merge-i18n.mjs
+                node .github/scripts/fork-merge-i18n.mjs || true
+              fi
               if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
                 echo "::error::Resolve the merge of $NIGHTLY into fork main before releasing."
                 git diff --name-only --diff-filter=U
