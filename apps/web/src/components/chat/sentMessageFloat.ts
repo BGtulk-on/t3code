@@ -24,6 +24,25 @@ function pruneExpiredOrigins(now: number): void {
   }
 }
 
+export function readActiveComposerEditorRect(): DOMRect | null {
+  if (typeof document === "undefined") return null;
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const activeStack = active?.closest<HTMLElement>('[data-chat-composer-stack="true"]');
+  const scopedEditor =
+    active?.closest<HTMLElement>('[data-testid="composer-editor"]') ??
+    activeStack?.querySelector<HTMLElement>('[data-testid="composer-editor"]') ??
+    activeStack;
+  if (scopedEditor) {
+    const rect = scopedEditor.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return rect;
+  }
+  for (const editor of document.querySelectorAll<HTMLElement>('[data-testid="composer-editor"]')) {
+    const rect = editor.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return rect;
+  }
+  return null;
+}
+
 export function recordSentMessageOrigin(messageId: MessageId, rect: DOMRect | null): void {
   const now = performance.now();
   pruneExpiredOrigins(now);

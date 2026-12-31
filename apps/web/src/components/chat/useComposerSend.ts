@@ -76,7 +76,7 @@ import {
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
-import { recordSentMessageOrigin } from "./sentMessageFloat";
+import { readActiveComposerEditorRect, recordSentMessageOrigin } from "./sentMessageFloat";
 import { planAdvanceToNextThread } from "../../advanceToNextThread";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
@@ -1304,7 +1304,7 @@ export function useComposerSend(input: ComposerSendInput) {
     // Uploads finish after the message shows as sending; the turn starts once they land.
     if (turnUsesAttachmentUploads) startDraftAttachmentUploads(composerAttachmentsSnapshot);
 
-    const sentMessageOriginRect = composerRef.current?.getEditorRect?.() ?? null;
+    const sentMessageOriginRect = readActiveComposerEditorRect();
     if (
       isCurrentRouteThread() &&
       multipleModelSelections === null &&
@@ -1597,7 +1597,7 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     recordSentMessageOrigin(
       messageIdForSend,
-      sentMessageOriginRect ?? composerRef.current?.getEditorRect?.() ?? null,
+      sentMessageOriginRect ?? readActiveComposerEditorRect(),
     );
     setOptimisticUserMessages((existing) => [...existing, optimisticMessage]);
     setThreadError(threadIdForSend, null);
